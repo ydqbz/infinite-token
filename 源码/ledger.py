@@ -1,4 +1,4 @@
-"""Local, idempotent usage ledger. Source files are opened only by the adapters."""
+"""Local, idempotent usage ledger and derived session descriptions."""
 from __future__ import annotations
 
 import collections
@@ -6,18 +6,22 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import adapters
 import extra_sources
 import pricing
 import migration
+import session_summaries
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 SOURCE_NAMES = ("Codex", "Claude Code", "Antigravity")
+SUMMARY_SOURCES = {"Codex", "Claude Code", "DeepSeek Harness", "Gemini CLI", "TRAE", "TRAE CN",
+                   "Cursor", "Antigravity"}
 
 
 def now():
@@ -80,6 +84,18 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS notes(source TEXT PRIMARY KEY, nfiles INTEGER, note TEXT);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
                 CREATE TABLE IF NOT EXISTS legacy_codex(uid TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS summary_files(
+                    source TEXT, path TEXT, signature TEXT NOT NULL, PRIMARY KEY(source,path));
+                CREATE TABLE IF NOT EXISTS session_descriptions(
+                    source TEXT, path TEXT, session TEXT, summary TEXT NOT NULL,
+                    kind TEXT NOT NULL, priority INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                    PRIMARY KEY(source,path,session));
+                CREATE INDEX IF NOT EXISTS ix_description_session
+                    ON session_descriptions(source,session,priority DESC,mtime DESC);
+                CREATE TABLE IF NOT EXISTS codex_thread_parents(
+                    path TEXT, child TEXT, parent TEXT NOT NULL, mtime INTEGER NOT NULL,
+                    PRIMARY KEY(path,child));
+                CREATE INDEX IF NOT EXISTS ix_thread_parent ON codex_thread_parents(child);
             """)
             if not any(row["name"] == "present" for row in db.execute("PRAGMA table_info(files)")):
                 db.execute("ALTER TABLE files ADD COLUMN present INTEGER NOT NULL DEFAULT 1")
@@ -204,6 +220,122 @@ class Ledger:
         threading.Thread(target=self._scan, daemon=True, name="local-import").start()
         return self.status()
 
+    def _index_session_summaries(self):
+        # Use independent file markers: upgrading must backfill old conversations
+        # without replaying already-accounted events or changing their prices.
+        with self.db() as db:
+            sessions = collections.defaultdict(set)
+            for source,session in db.execute("SELECT DISTINCT source,session FROM events"):
+                if source in SUMMARY_SOURCES and session != "未知会话":
+                    sessions[source].add(session)
+            previous = {(s,p):v for s,p,v in db.execute("SELECT source,path,signature FROM summary_files")}
+            inputs = [(source,Path(path)) for source,path in db.execute(
+                "SELECT source,path FROM files WHERE present=1 AND error='' ORDER BY rowid DESC")
+                if source in sessions and not path.lower().endswith(".csv")]
+        indexes = []
+        if "Codex" in sessions:
+            home = Path(os.environ.get("CODEX_HOME") or Path.home()/".codex")
+            homes = {home}
+            for source,path in inputs:
+                if source == "Codex":
+                    for directory in path.parents:
+                        if directory.name in ("sessions","archived_sessions"):
+                            homes.add(directory.parent)
+                            break
+            for directory in sorted(homes):
+                indexes.append(("Codex",directory/"session_index.jsonl"))
+                indexes.extend(("Codex",path) for path in directory.glob("state_*.sqlite")
+                               if path.stem.removeprefix("state_").isdigit())
+            # Newly metered sessions may already have a title in an unchanged index.
+            index_scope = hashlib.sha256(json.dumps(sorted(sessions["Codex"])).encode()).hexdigest()
+        tasks = []
+        failures = 0
+        for source,path in dict.fromkeys(indexes + inputs):
+            try:
+                stat = path.stat()
+                signature = f"2:{stat.st_size}:{stat.st_mtime_ns}"
+                if source == "Antigravity":
+                    for related in sorted(adapters.related_files(source,path)):
+                        side = related.stat()
+                        signature += f":{related.name}:{side.st_size}:{side.st_mtime_ns}"
+                if (source,path) in indexes:
+                    signature += ":" + index_scope
+                newest = stat.st_mtime_ns
+                if path.suffix.lower() in (".db",".sqlite",".sqlite3",".vscdb"):
+                    try:
+                        wal = Path(str(path)+"-wal").stat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        newest = max(newest,wal.st_mtime_ns)
+                        signature += f":{wal.st_size}:{wal.st_mtime_ns}"
+                if previous.get((source,str(path))) != signature:
+                    tasks.append((source,path,signature,newest))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failures += 1
+        tasks.sort(key=lambda t: ((t[0],t[1]) not in indexes,-t[3]))
+        for i,(source,path,signature,newest) in enumerate(tasks,1):
+            self._update(message=f"正在补齐会话摘要（{i}/{len(tasks)}）")
+            try:
+                descriptions = session_summaries.read_summaries(source,path)
+                parents = None
+                if (source,path) in indexes and path.suffix == ".sqlite":
+                    parents = self._read_codex_parents(path)
+                rows = []
+                for session,(summary,kind) in descriptions.items():
+                    if session not in sessions[source] or not summary or kind not in ("summary","title"):
+                        continue
+                    priority = 3 if kind == "summary" else 2 if path.name == "session_index.jsonl" else 1
+                    rows.append((source,str(path),session,summary,kind,priority,newest))
+                with self.db() as db:
+                    if parents is not None:
+                        db.execute("DELETE FROM codex_thread_parents WHERE path=?", (str(path),))
+                        db.executemany("INSERT INTO codex_thread_parents VALUES(?,?,?,?)",
+                                       ((str(path),child,parent,newest) for child,parent in parents
+                                        if child in sessions[source] and child != parent))
+                    db.execute("DELETE FROM session_descriptions WHERE source=? AND path=?", (source,str(path)))
+                    db.executemany("INSERT INTO session_descriptions VALUES(?,?,?,?,?,?,?)", rows)
+                    db.execute("INSERT OR REPLACE INTO summary_files VALUES(?,?,?)", (source,str(path),signature))
+            except Exception:
+                # A locked DB or incomplete compressed file must retain its last
+                # successful summary and be retried on the next background scan.
+                failures += 1
+        return failures
+
+    @staticmethod
+    def _read_codex_parents(path):
+        # Only use explicit spawn edges, never timestamps, projects or similar titles.
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.5)) as state:
+            columns = {r[1] for r in state.execute("PRAGMA table_info(thread_spawn_edges)")}
+            if not {"parent_thread_id","child_thread_id"} <= columns:
+                return []
+            return list(state.execute("""SELECT child_thread_id,MIN(parent_thread_id)
+                FROM thread_spawn_edges WHERE parent_thread_id IS NOT NULL GROUP BY child_thread_id
+                HAVING COUNT(DISTINCT parent_thread_id)=1"""))
+
+    @staticmethod
+    def _parent_topic(db, session, descriptions):
+        visited = {session}
+        while len(visited) <= 32:
+            edge = db.execute("""SELECT parent FROM codex_thread_parents WHERE child=?
+                ORDER BY mtime DESC,path LIMIT 1""",(session,)).fetchone()
+            if not edge or edge[0] in visited:
+                break
+            session = edge[0]
+            visited.add(session)
+            key = ("Codex",session)
+            if key not in descriptions:
+                row = db.execute("""SELECT summary,kind FROM session_descriptions
+                    WHERE source='Codex' AND session=? ORDER BY priority DESC,mtime DESC,path LIMIT 1""",
+                    (session,)).fetchone()
+                descriptions[key] = tuple(row) if row else (None,None)
+            topic = descriptions[key][0]
+            if topic:
+                return topic,"parent"
+        return None,None
+
     def _scan(self):
         try:
             with self.worker_lock:
@@ -259,7 +391,10 @@ class Ledger:
                 message = f"已完成扫描，本次读取{len(tasks)}个文件"
                 if errors:
                     message += "，部分文件读取失败（" + "、".join(f"{s} {n}" for s,n in errors.items()) + "）"
-                self._update(updated=stamp,message=message)
+            failures = self._index_session_summaries()
+            if failures:
+                message += f"，{failures}个摘要来源待重试"
+            self._update(updated=stamp,message=message)
         except Exception as exc:
             self._update(message=f"扫描中断（{type(exc).__name__}），可重新扫描")
         finally:
@@ -347,6 +482,21 @@ class Ledger:
                 add(models.setdefault(m,empty_group(model=m[0],company=m[1],source=m[2])),row)
                 add(projects.setdefault(p,empty_group(project=p)),row)
                 add(sessions.setdefault(s,empty_group(session=s[0],model=s[1],source=s[2],project=p)),row)
+            descriptions = {}
+            for source,session,summary,kind in db.execute("""
+                    SELECT source,session,summary,kind FROM session_descriptions
+                    WHERE (source,session) IN (SELECT DISTINCT source,session FROM events WHERE day=?)
+                    ORDER BY priority DESC,mtime DESC,path""",(day,)):
+                descriptions.setdefault((source,session),(summary,kind))
+            inherited = {}
+            for group in sessions.values():
+                key = (group["source"],group["session"])
+                label = descriptions.get(key,(None,None))
+                if not label[0] and key[0] == "Codex":
+                    if key not in inherited:
+                        inherited[key] = self._parent_topic(db,key[1],descriptions)
+                    label = inherited[key]
+                group["summary"],group["summaryKind"] = label
             daily = {r["date"]:dict(r) for r in db.execute("""SELECT day AS date, SUM(tokens) AS tokens,
                 SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
                 COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events

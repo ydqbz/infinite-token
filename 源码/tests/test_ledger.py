@@ -6,6 +6,84 @@ from ledger import Ledger
 
 
 class LedgerTests(unittest.TestCase):
+    def test_child_without_own_text_can_show_only_an_explicit_parent_topic(self):
+        import os
+        import sqlite3
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ,{"CODEX_HOME":td}):
+            directory = Path(td)
+            app = Ledger(directory)
+            log = directory/"log.jsonl"
+            log.touch()
+            with closing(sqlite3.connect(directory/"state_5.sqlite")) as state:
+                state.executescript("""
+                    CREATE TABLE threads(id,title);
+                    INSERT INTO threads VALUES('parent','Plan the report'),('own','Own task title');
+                    CREATE TABLE thread_spawn_edges(child_thread_id,parent_thread_id);
+                    INSERT INTO thread_spawn_edges VALUES('child','parent'),('own','parent'),
+                        ('grandchild','child'),('cycle','cycle2'),('cycle2','cycle');
+                """)
+            events = [dict(key=s, ts="2026-12-01T02:00:00Z", total=3,model="m",session=s)
+                      for s in ("parent","child","grandchild","own","unrelated","cycle","cycle2")]
+            with patch("adapters.parse_file",return_value=events):
+                app._import_file("Codex",log,log.stat(),"1.0.1:"+str(log.stat().st_mtime_ns))
+            self.assertEqual(app._index_session_summaries(),0)
+            results = {r["session"]:(r["summary"],r["summaryKind"])
+                       for r in app.data("2026-12-01",7)["sessions"]}
+            self.assertEqual(results["child"],("Plan the report","parent"))
+            self.assertEqual(results["grandchild"],results["child"])
+            self.assertEqual(results["own"],("Own task title","title"))
+            self.assertEqual(results["unrelated"],(None,None))
+            self.assertEqual(results["cycle"],(None,None))
+
+    def test_session_summary_backfill_is_incremental_and_independent_of_metering(self):
+        import os
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"CODEX_HOME":td}):
+            directory = Path(td)
+            log = directory/"chat.jsonl"
+            titles = directory/"session_index.jsonl"
+            log.write_text("messages")
+            titles.write_text("titles")
+            app = Ledger(directory)
+            event = dict(key="test",ts="2026-12-01T02:00:00Z",total=150,model="m",session="S")
+            with patch("adapters.parse_file",return_value=[event]):
+                app._import_file("Codex",log,log.stat(),"1.0.1:"+str(log.stat().st_mtime_ns))
+            def day():
+                return app.data("2026-12-01",7)
+            before = day()["totals"]
+            self.assertIsNone(day()["sessions"][0]["summary"])
+            def first(source,path):
+                if path == titles:
+                    return {"S":("Old title","title"),"Unmetered":("Private title","title")}
+                return {"S":("Discuss filter placement","summary")}
+            reader = Mock(side_effect=first)
+            with patch("adapters.discover",return_value={"Codex":[log]}), patch("extra_sources.discover",return_value={}), \
+                    patch("session_summaries.read_summaries",reader), \
+                    patch("adapters.parse_file",side_effect=AssertionError("must retain usage markers")):
+                app._scan()
+                self.assertEqual(reader.call_count,2)
+                app._scan()
+                self.assertEqual(reader.call_count,2)
+                self.assertEqual(day()["sessions"][0]["summaryKind"],"summary")
+                with app.db() as db:
+                    self.assertFalse(db.execute("SELECT 1 FROM session_descriptions WHERE session='Unmetered'").fetchone())
+                titles.write_text("new native title")
+                reader.side_effect = lambda source,path: {"S":("New title","title")}
+                app._scan()
+                self.assertEqual(day()["sessions"][0]["summary"],"Discuss filter placement")
+                with app.db() as db:
+                    db.execute("DELETE FROM summary_files WHERE path=?",(str(log),))
+                reader.side_effect = OSError("temporary read failure")
+                app._scan()
+                self.assertEqual(day()["sessions"][0]["summary"],"Discuss filter placement")
+                self.assertIn("待重试",app.status()["message"])
+                reader.side_effect = lambda source,path: {}
+                app._scan()
+                row = day()["sessions"][0]
+                self.assertEqual((row["summary"],row["summaryKind"]),("New title","title"))
+            self.assertEqual(day()["totals"],before)
+
     def test_historical_prices_survive_refresh_and_reconcile_across_views(self):
         import pricing
         with tempfile.TemporaryDirectory() as td:

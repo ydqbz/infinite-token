@@ -172,7 +172,23 @@ function projects(d){
   return `<section class="panel panel-inner">${header("当日项目用量")}${table([["项目"],["用量记录",1],["Token",1],["API折算费用",1]],list(d.projects).map(r=>[btn(r.project||"未归属项目",`data-project="${esc(r.project)}"`),fmt(r.events),fmt(r.tokens),expense(r)]))}</section>`;
 }
 function sessionTable(sessions){
-  return table([["会话"],["模型"],["工具"],["Token",1],["API折算费用",1]],sessions.map(r=>[ `<span title="${esc(r.session)}">${esc(r.session&&r.session.length>22?r.session.slice(0,19)+"…":r.session||"未知会话")}</span>`,esc(r.model),esc(r.source),fmt(r.tokens),expense(r)]));
+  const headers=[["会话摘要"],["模型"],["工具"],["Token",1],["API折算费用",1]];
+  const rows=sessions.map(r=>{
+    const text=r.summary?.trim() || "暂无摘要";
+    const parentTopic=r.summaryKind==="parent" && Boolean(r.summary?.trim());
+    const origin=parentTopic ? "子会话缺少独立摘要，显示关联主会话的主题。" :
+      r.summaryKind==="title" && r.summary?.trim() ? "来自会话标题" : "";
+    const key=esc(JSON.stringify([state.date,r.source,r.session,r.project,r.model]));
+    const disclosure=`<details class="session-topic">
+      <summary data-session-key="${key}"><span>${parentTopic ? '<small class="parent-topic-label">主会话主题</small>' : ""}${esc(text)}</span></summary>
+      ${origin ? `<div class="session-origin">${origin}</div>` : ""}
+      <div class="session-id">会话编号 <code>${esc(r.session || "未记录")}</code></div>
+    </details>`;
+    const values=[esc(r.model),esc(r.source),fmt(r.tokens),expense(r)];
+    return [disclosure,...values.map((value,i)=>
+      `<span class="session-label" aria-hidden="true">${headers[i+1][0]}</span>${value}`)];
+  });
+  return `<div class="session-table">${table(headers,rows)}</div>`;
 }
 function unitRate(value){
   return value==null?"—":`$${Number(value).toLocaleString("en-US",{maximumFractionDigits:8})}`;
@@ -214,8 +230,14 @@ function render(){
   if(markup===lastMarkup)return;
   const focus=content.contains(document.activeElement)?focusKey(document.activeElement):"";
   const priceScroll=state.view==="prices" ? content.querySelector(".price-options")?.scrollTop : undefined;
+  const expandedSessions=new Set(Array.from(content.querySelectorAll(".session-topic[open] > summary"),s=>s.dataset.sessionKey));
   lastMarkup=markup;
   content.innerHTML=markup;
+  if(expandedSessions.size){
+    for(const summary of content.querySelectorAll(".session-topic > summary")){
+      if(expandedSessions.has(summary.dataset.sessionKey))summary.parentElement.open=true;
+    }
+  }
   if(focus)content.querySelector(focus)?.focus({preventScroll:true});
   if(state.view==="prices")revealPriceSelection(priceScroll);
 }
