@@ -41,7 +41,7 @@ def install_previous(base: Path, directory: Path) -> bool:
     sqlite_name = "usage.sqlite3"
     current = target / sqlite_name
     parent = Path(base).resolve().parent
-    candidates = [parent / version / "数据" for version in ("V1.0.1","V1.0.0")]
+    candidates = [parent / version / "数据" for version in ("V1.1.0","V1.0.1","V1.0.0")]
     source = next((d for d in candidates if d != target and (d/sqlite_name).is_file()),None)
     if current.exists() or source is None:
         return False
@@ -67,7 +67,8 @@ def install_previous(base: Path, directory: Path) -> bool:
                 if not _recognized(dest) or dest.execute("PRAGMA quick_check").fetchone() != ("ok",):
                     raise ValueError("旧版账本备份未通过完整性检查")
 
-        candidates = [source / "price-catalog.json", *sorted((source/"price-history").glob("*.json")),
+        candidates = [source / "price-catalog.json", source / "interface.json", source / "source-roots.json",
+                      *sorted((source/"price-history").glob("*.json")),
                       *sorted((source/"导入").glob("*.csv"))]
         extras = []
         for file in candidates:

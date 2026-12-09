@@ -30,6 +30,7 @@ function savePreference(update){
  prefWriteQueue=prefWriteQueue.catch(()=>{}).then(()=>get("/api/preferences",{method:"POST",headers:{"Content-Type":"application/json","X-Infinite-Token":"1"},body:JSON.stringify(update)})).catch(()=>toast("偏好保存失败"));
 }
 let prefWriteQueue=Promise.resolve();
+let prefsReady;
 function setDrawerSize(w,h){
  const drawer=$("drawer");
  drawer.style.setProperty("--drawer-width",`${Math.round(Math.min(innerWidth-16,Math.max(Math.min(innerWidth-16,340),w)))}px`);
@@ -45,7 +46,7 @@ function initControls(){
  const dialog=$("drawer"),handle=$("resize-drawer");
  redrawSize();
  get("/assets/source-icons.json").then(icons=>{extraIcons=icons||{};if(state.view==="sources")render();}).catch(()=>{});
- get("/api/preferences").then(data=>{const valid=Object.fromEntries(Object.entries(data).filter(([k])=>!(k in prefs)));Object.assign(prefs,valid);
+ prefsReady=get("/api/preferences").then(data=>{const valid=Object.fromEntries(Object.entries(data).filter(([k])=>!(k in prefs)));Object.assign(prefs,valid);
  if([14,28,56].includes(prefs.pageSize))panels.pageSize=prefs.pageSize;redrawSize();if(state.data)render();
  }).catch(()=>{});
  $("open-calendar").onclick=()=>calendar($("calendar").hidden);

@@ -20,8 +20,10 @@ import migration
 import extra_sources
 from flow import ProjectFlow
 from preferences import Preferences
+from updates import UpdateManager
+from install_update import cleanup_finished, start_install
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -63,7 +65,9 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         try:
             if path == "/api/health":
-                return self.result({"name":"Infinite Token","version":VERSION,"instance":self.server.instance})
+                return self.result({"name":"Infinite Token","version":VERSION,"instance":self.server.instance,"pid":os.getpid()})
+            if path == "/api/update":
+                return self.result(update_view(self.server))
             if path == "/api/status":
                 return self.result(self.server.ledger.status())
             if path == "/api/preferences":
@@ -111,6 +115,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self.same_host() or self.headers.get("X-Infinite-Token") != "1" or self.headers.get("Origin") not in (None,self.server.url):
             return self.result({"error":"仅接受本地应用操作"},403)
         path = urllib.parse.urlsplit(self.path).path
+        if self.server.preparing_install.is_set() and path != "/api/heartbeat":
+            return self.result({"error":"正在准备重启，请稍候"},409)
+        if path in ("/api/update/check","/api/update/download","/api/update/later","/api/update/skip"):
+            manager = self.server.updates
+            try:
+                if path.endswith("/check"):
+                    manager.check(manual=True)
+                elif path.endswith("/download"):
+                    manager.download()
+                else:
+                    manager.dismiss(path.rsplit("/",1)[1])
+                return self.result(update_view(self.server))
+            except (ValueError,RuntimeError,OSError) as exc:
+                return self.result({"error":str(exc)[:240]},409)
         if path in ("/api/preferences","/api/source-roots"):
             try:
                 size = int(self.headers.get("Content-Length","0"))
@@ -142,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
 def open_window(url,directory):
     host = Path(__file__).resolve().parent / "native-host" / "InfiniteToken.Window.exe"
     if os.name == "nt" and host.is_file():
-        subprocess.Popen([str(host),url,str(Path(directory).resolve()/"窗口缓存")],
+        subprocess.Popen([str(host),url,str(Path(directory).resolve()/"窗口缓存"),str(os.getpid())],
                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         return
     for root in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
@@ -153,6 +171,33 @@ def open_window(url,directory):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
     webbrowser.open(url)
+
+
+def update_view(server):
+    state = server.updates.status()
+    try:
+        result = json.loads((server.ledger.directory/"update-result.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(result,dict) or result.get("status") not in ("ok","failed"):
+            result = None
+    except (OSError,ValueError):
+        result = None
+    return {**state,"installResult":result}
+
+
+def install_release(server,archive,version,digest,restart_args):
+    server.preparing_install.set()
+    try:
+        deadline = time.monotonic() + 150
+        while server.ledger.status()["scanning"] or server.ledger.price_busy:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("账本仍在更新，请稍后重试安装")
+            time.sleep(.25)
+        start_install(archive,digest,version,server.ledger.directory,restart_args)
+    except Exception:
+        server.preparing_install.clear()
+        raise
+    # Allow the current UI to show the final state before the old instance exits.
+    threading.Timer(1.2,server.shutdown).start()
 
 
 def needs_refresh(ledger):
@@ -175,9 +220,12 @@ def maintain(server,standalone,auto_prices):
     last_scan = last_price = time.monotonic()
     while not server.stopping.wait(5):
         moment = time.monotonic()
+        if server.preparing_install.is_set():
+            continue
         if standalone and moment-server.last_visit > 180 and not server.ledger.status()["scanning"] and not server.ledger.price_busy:
-            server.shutdown()
-            return
+            if server.updates.status()["phase"] not in ("downloading","installing"):
+                server.shutdown()
+                return
         if moment-last_scan >= 180:
             server.ledger.request_scan()
             last_scan = moment
@@ -207,6 +255,7 @@ def main():
     parser.add_argument("--data-dir",type=Path)
     parser.add_argument("--no-browser",action="store_true")
     parser.add_argument("--no-price-refresh",action="store_true")
+    parser.add_argument("--no-update-check",action="store_true",help="启动时跳过联网检查软件版本")
     parser.add_argument("--port",type=int,default=0)
     parser.add_argument("--port-file",type=Path)
     parser.add_argument("--version",action="version",version=VERSION)
@@ -250,16 +299,35 @@ def main():
         server.url = "http://"+server.address
         server.instance = secrets.token_hex(16)
         server.stopping = threading.Event()
+        server.preparing_install = threading.Event()
         server.last_visit = time.monotonic()
         if use_default:
             migration.install_previous(BASE,args.data_dir)
         server.ledger = Ledger(args.data_dir)
         server.flow = ProjectFlow(server.ledger)
         server.preferences = Preferences(args.data_dir)
+        portable = getattr(sys,"frozen",False) and os.name == "nt"
+        if portable:
+            cleanup_finished(BASE)
+        restart_args = []
+        if not use_default:
+            restart_args.extend(["--data-dir",str(args.data_dir.resolve())])
+        for flag, enabled in (("--no-browser",args.no_browser),("--no-price-refresh",args.no_price_refresh),("--no-update-check",args.no_update_check)):
+            if enabled:
+                restart_args.append(flag)
+        if args.port:
+            restart_args.extend(["--port",str(args.port)])
+        if args.port_file:
+            restart_args.extend(["--port-file",str(args.port_file.resolve())])
+        def on_ready(archive,version,digest):
+            install_release(server,archive,version,digest,restart_args)
+        server.updates = UpdateManager(args.data_dir,VERSION,on_ready if portable else None)
         descriptor.write_text(json.dumps(dict(port=server.server_port,instance=server.instance)),encoding="utf8")
         if args.port_file:
             args.port_file.write_text(server.url,encoding="utf8")
         server.ledger.request_scan()
+        if not args.no_update_check:
+            server.updates.check()
         if not args.no_price_refresh and needs_refresh(server.ledger):
             server.ledger.refresh_prices()
         threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()

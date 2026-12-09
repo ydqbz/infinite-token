@@ -19,3 +19,5 @@ $dest = Join-Path $bundle 'InfiniteToken.Window.exe'
 $icon = Join-Path (Split-Path -Parent $PSScriptRoot) 'icon.ico'
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$dest" "/win32icon:$icon" "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.WinForms.dll')" (Join-Path $PSScriptRoot 'Window.cs')
 if ($LASTEXITCODE -ne 0) { throw '桌面窗口编译失败' }
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Update.exe')" /reference:System.Web.Extensions.dll (Join-Path $PSScriptRoot 'UpdateWorker.cs')
+if ($LASTEXITCODE -ne 0) { throw '更新程序编译失败' }

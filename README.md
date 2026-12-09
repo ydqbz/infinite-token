@@ -2,7 +2,7 @@
 
 Infinite Token是一个Windows本地用量账本。它从开发工具留下的计量记录中提取模型、日期和Token数，让你查到某天用了哪些模型、哪个项目用得最多，以及这些调用按当日公开API费率约合多少美元。
 
-[下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/download/v1.1.0/Infinite-Token-v1.1.0-Windows-x64.zip) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
+[下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/download/v1.2.0/Infinite-Token-v1.2.0-Windows-x64.zip) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
 
 ![Infinite Token首页，展示虚构的三个模型、每日费用趋势和工具用量占比](docs/preview.png)
 
@@ -43,7 +43,13 @@ v1.1.0按调用发生日匹配同日核价快照或带生效日期的官方公�
 
 账本保存在程序旁的`数据/`目录。程序在本机解析日志，数据库保留模型、会话标识和项目路径等元数据。界面监听本机回环地址，更新费率时访问厂商公开文档。备份时，待本地服务退出后复制整个`数据/`目录。分享软件时使用Releases提供的干净压缩包。
 
-从v1.0.x升级时，把旧版目录按原名称`V1.0.1`或`V1.0.0`放在新版目录旁边，保留旧版下的`数据/`。新版首次启动时优先迁移V1.0.1的账本；已有新版账本时继续使用该账本。升级后历史金额会按新版的日期规则重新匹配。
+## 软件更新与反馈
+
+v1.2.0起，启动时会在后台检查本仓库的GitHub正式发行版。发现新版本后可先看更新说明，再选择「立即更新」「稍后提醒」或「跳过此版本」。侧栏的版本入口可以手动检查。Windows便携版会校验下载包的SHA-256，更新后重新打开原账本。源码运行模式请通过Git获取新版。
+
+v1.1.0及更早版本需要先手动下载一次。退出旧程序，将新包解压到原程序目录即可沿用`数据/`。若分目录存放，新版首次启动时会从相邻的`V1.1.0`、`V1.0.1`、`V1.0.0`依次寻找旧账本，也会迁移已有界面偏好和自定义来源配置。
+
+「反馈与联系」内可以访问作者主页、复制公开联系方式，或前往GitHub提交问题。提交内容由你填写，程序不会随反馈发送账本。[作者ydqbz](https://github.com/ydqbz) · [GitHub Issues](https://github.com/ydqbz/infinite-token/issues)
 
 ## 从源码运行
 
@@ -61,6 +67,15 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install pyinstaller
 .\源码\build.ps1 -Python (Resolve-Path .\.venv\Scripts\python.exe).Path
 ```
+
+## 发布后续更新
+
+维护者发布时，先同步程序版本与Windows版本资源，在本仓库创建形如`v1.2.1`的正式Release。把改动写进Release正文，软件会用它展示更新详情。先将以下两个附件上传到草稿，检查后再公开：
+
+- `Infinite-Token-v1.2.1-Windows-x64.zip`。压缩包根目录包含`Infinite Token.exe`、`LICENSE`、`第三方许可.txt`和`版本说明.md`。
+- `SHA256SUMS.txt`。用UTF-8写入一行：压缩包的64位十六进制SHA-256值、两个空格、完整ZIP文件名。
+
+把例中的版本号换成实际版本号。用户下次打开软件时会检查正式Release；只推送源码或创建草稿不会发出更新提醒。
 
 ## 许可
 

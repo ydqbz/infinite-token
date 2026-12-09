@@ -1,7 +1,7 @@
 "use strict";
 const presentation = {
  overview:"按天查看用量与折算费用",models:"按公司、工具和模型查看用量",projects:"查看所选日期的项目与会话",
- activity:"按日期回看活动记录",flow:"比较项目用量与费用，再查看模型构成",sources:"查看本机工具与计量覆盖范围",prices:"按使用日期查阅模型费率"
+ activity:"按日期回看活动记录",flow:"比较项目用量与费用，再查看模型构成",sources:"查看本机工具与计量覆盖范围",prices:"按使用日期查阅模型费率",feedback:"提交使用反馈或联系项目作者"
 };
 const panels = {page:0,pageSize:14,source:"",vendor:"",priceModel:"",search:"",flowDays:7,flowProject:null,flowModel:0,allProjects:false};
 function watermark(){

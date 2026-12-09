@@ -18,7 +18,7 @@ internal sealed class LedgerWindow : Form
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
-    private LedgerWindow(Uri endpoint, string profile)
+    private LedgerWindow(Uri endpoint, string profile, int parentPid)
     {
         this.endpoint = endpoint;
         this.profile = profile;
@@ -34,6 +34,16 @@ internal sealed class LedgerWindow : Form
         browser.Dock = DockStyle.Fill;
         Controls.Add(browser);
         Shown += Initialize;
+        if (parentPid > 0)
+        {
+            var timer = new Timer { Interval = 400 };
+            Process parent;
+            try { parent = Process.GetProcessById(parentPid); }
+            catch (ArgumentException) { Shown += (s, e) => Close(); return; }
+            timer.Tick += (s, e) => { if (parent.HasExited) Close(); };
+            FormClosed += (s, e) => { timer.Dispose(); parent.Dispose(); };
+            timer.Start();
+        }
     }
 
     private void OpenOfficial(string address)
@@ -78,12 +88,14 @@ internal sealed class LedgerWindow : Form
     private static void Main(string[] args)
     {
         Uri uri;
-        if (args.Length != 2 || !Uri.TryCreate(args[0], UriKind.Absolute, out uri) ||
+        if ((args.Length != 2 && args.Length != 3) || !Uri.TryCreate(args[0], UriKind.Absolute, out uri) ||
             uri.Scheme != Uri.UriSchemeHttp || uri.Host != "127.0.0.1") return;
         SetCurrentProcessExplicitAppUserModelID("InfiniteToken.Ledger");
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new LedgerWindow(uri, args[1]));
+        int parentPid = 0;
+        if (args.Length == 3 && !Int32.TryParse(args[2], out parentPid)) return;
+        Application.Run(new LedgerWindow(uri, args[1], parentPid));
     }
 }
 

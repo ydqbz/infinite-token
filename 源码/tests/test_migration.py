@@ -93,6 +93,21 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(list(self.target.iterdir()), [])
         self.assertTrue(self.install())
 
+    def test_manual_120_upgrade_preserves_110_settings(self):
+        old = self.start_database()
+        root = self.base.parent
+        source = root/"V1.1.0"/"数据"
+        source.mkdir(parents=True)
+        with closing(sqlite3.connect(source/"usage.sqlite3")) as db:
+            old.backup(db)
+        (source/"interface.json").write_text('{"pageSize":28}')
+        (source/"source-roots.json").write_text('{"Custom":[]}')
+        base = root/"V1.2.0"
+        dest = base/"数据"
+        self.assertTrue(migration.install_previous(base,dest))
+        self.assertEqual(json.loads((dest/"interface.json").read_text()), {"pageSize":28})
+        self.assertEqual(json.loads((dest/"source-roots.json").read_text()), {"Custom":[]})
+
     def test_legacy_parent_headers_and_delta_keys(self):
         path = self.target/"session.jsonl"
         records = []

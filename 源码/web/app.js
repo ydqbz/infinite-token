@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const views = [
   ["overview","用量总览",0xE80F],["models","模型明细",0xF158],["projects","项目账本",0xE8B7],
-  ["activity","使用足迹",0xE823],["flow","用量流向",0xE9D9],["sources","数据来源",0xEDA2],["prices","价格表",0xE8EC]
+  ["activity","使用足迹",0xE823],["flow","用量流向",0xE9D9],["sources","数据来源",0xEDA2],["prices","价格表",0xE8EC],
+  ["feedback","反馈与联系",0xE939]
 ];
 const titles = Object.fromEntries(views.map(([key,label]) => [key,label]));
 const state = {view:"overview",followToday:true,date:"",windowEnd:"",days:7,metric:"cost",period:"day",company:"",source:"",model:"",data:null,trend:[],version:0,receiptVersion:0};
@@ -56,6 +57,7 @@ function nav(){
     else button.removeAttribute("aria-current");
   }
   $("title").textContent=titles[state.view];$("subtitle").textContent=presentation[state.view];
+  document.querySelector(".top-actions").hidden=state.view==="feedback";
 }
 function selectView(view){
   if(!Object.hasOwn(titles,view))return;
@@ -96,7 +98,7 @@ async function load(){
     $("connection").textContent="连接中断";
     $("content").inert=false;
     $("content").setAttribute("aria-busy","false");
-    if(!state.data || state.date!==state.data.date){lastMarkup="";$("content").innerHTML=`<div class="panel empty">本地账本读取失败。${esc(error.message)} ${btn("重试",'data-action="retry"',"tiny")}</div>`;}
+    if(state.view!=="feedback"&&(!state.data || state.date!==state.data.date)){lastMarkup="";$("content").innerHTML=`<div class="panel empty">本地账本读取失败。${esc(error.message)} ${btn("重试",'data-action="retry"',"tiny")}</div>`;}
     timer=setTimeout(load,8000);
   }
 }
@@ -184,7 +186,23 @@ function focusKey(node){
 function render(){
   nav();
   const d=state.data;
-  if(!d||d.date!==state.date)return;
+  if(state.view==="feedback"){
+    const page=feedbackPage();
+    const content=$("content");
+    content.inert=false;
+    content.setAttribute("aria-busy","false");
+    if(lastMarkup!==page){lastMarkup=page;content.innerHTML=page;}
+    if(d)updateDateMeta(d);
+    return;
+  }
+  if(!d||d.date!==state.date){
+    if($("content").querySelector(".feedback-layout")){
+      lastMarkup="";
+      $("content").innerHTML='<div class="panel empty">正在读取本地账本…</div>';
+      load();
+    }
+    return;
+  }
   const busy=d.status?.scanning;
   $("connection").textContent=busy?"正在扫描":"本地账本";
   $("connection").classList.toggle("busy",!!busy);
@@ -286,4 +304,4 @@ window.addEventListener("hashchange",()=>{const v=location.hash.slice(1);if(Obje
 state.date=localDate();state.windowEnd=state.date;$("date").value=state.date;
 const initial=location.hash.slice(1);
 if(Object.hasOwn(titles,initial))state.view=initial;
-initControls();nav();load();
+initControls();render();load();initSupport();
