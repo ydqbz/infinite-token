@@ -1,3 +1,18 @@
 {
+  "Codex": "codex.png",
+  "Claude Code": "claude.png",
+  "Antigravity": "antigravity.png",
+  "Cursor": "cursor.png",
+  "VS Code Chat": "vscode.png",
+  "TRAE CN": "trae.png",
+  "TRAE": "trae.png",
+  "DeepSeek Harness": "harness.png",
+  "ChatGPT": "chatgpt-desktop.png",
+  "Claude桌面": "claude-desktop.png",
+  "Gemini桌面": "gemini-desktop.png",
+  "Gemini CLI": "gemini-desktop.png",
+  "Kimi": "kimi-desktop.png",
+  "豆包": "doubao-desktop.png",
+  "外部用量": "file-import.svg",
   "GitHub Copilot CLI": "github-copilot.svg"
 }

@@ -23,7 +23,7 @@ from preferences import Preferences
 from updates import UpdateManager
 from install_update import cleanup_finished, start_install
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {

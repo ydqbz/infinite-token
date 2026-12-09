@@ -2,7 +2,7 @@
 
 Infinite Token是一个Windows本地用量账本。它从开发工具留下的计量记录中提取模型、日期和Token数，让你查到某天用了哪些模型、哪个项目用得最多，以及这些调用按当日公开API费率约合多少美元。
 
-[下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/download/v1.2.0/Infinite-Token-v1.2.0-Windows-x64.zip) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
+[下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/latest) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
 
 ![Infinite Token首页，展示虚构的三个模型、每日费用趋势和工具用量占比](docs/preview.png)
 
@@ -79,4 +79,4 @@ py -3.13 -m venv .venv
 
 ## 许可
 
-项目自有源码采用MIT许可证。发行包内组件按各自许可证分发。公开版使用文字缩写标识多数工具来源。[MIT许可证](LICENSE) · [第三方许可](第三方许可.txt)
+项目自有源码采用MIT许可证。发行包内组件按各自许可证分发。数据来源页随程序提供已收录工具的品牌图标，可离线显示。外部导入使用文件图标，尚未收录图标的工具显示缩写。各品牌图标及其来源见第三方许可。[MIT许可证](LICENSE) · [第三方许可](第三方许可.txt)

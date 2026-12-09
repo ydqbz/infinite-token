@@ -22,8 +22,10 @@ function feedbackPage() {
     <section class="panel feedback-issue">
       <h2>问题与建议</h2>
       <p>遇到用量统计、计价或更新问题？在GitHub提交反馈时，可以附上软件版本和复现步骤。</p>
-      <a class="support-cta" href="${projectHome}/issues/new" rel="noopener noreferrer" target="_blank">提交问题 ↗</a>
-      <a class="support-link" href="${projectHome}/issues" rel="noopener noreferrer" target="_blank">查看已有反馈 ↗</a>
+      <div class="feedback-actions">
+        <a class="support-cta" href="${projectHome}/issues/new" rel="noopener noreferrer" target="_blank">提交问题 ↗</a>
+        <a class="support-link" href="${projectHome}/issues" rel="noopener noreferrer" target="_blank">查看已有反馈 ↗</a>
+      </div>
     </section>
     <section class="panel contact-methods"><h2>联系作者</h2><ul>${channels}</ul></section>
   </div>`;

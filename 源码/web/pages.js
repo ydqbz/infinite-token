@@ -61,8 +61,10 @@ function sourceStyle(name) {
 }
 let extraIcons = {};
 function sourceLogo(s) {
- const file = Object.hasOwn(extraIcons, s.source) ? extraIcons[s.source] : null;
- if (file === "github-copilot.svg") return '<img src="/assets/github-copilot.svg" alt="">';
+ const imported = s.source.startsWith("外部用量 · ");
+ const name = imported ? s.source.slice("外部用量 · ".length) : s.source;
+ const file = Object.hasOwn(extraIcons, name) ? extraIcons[name] : imported && extraIcons["外部用量"];
+ if (file && /^[a-z0-9-]+\.(?:png|svg)$/.test(file)) return `<img src="/assets/${file}" alt="">`;
  const [, initials, color] = sourceStyle(s.source);
  return `<span class="source-initials" style="--tone:${color}" aria-hidden="true">${esc(initials)}</span>`;
 }
@@ -87,6 +89,18 @@ function sources(d){
  const note=active.note||"尚无来源说明"; const rootName=active.source.startsWith("外部用量")?"外部用量":active.source;
  return `<div class="stack"><div class="panel-header"><span>${rows.length}个来源　·　${rows.filter(s=>s.events>0).length}个已记录用量</span><span class="source-controls">${btn("添加来源",'data-root-editor=""',"tiny")}${btn(scan.scanning?"正在扫描…":"重新扫描",`data-action="scan" ${scan.scanning?"disabled":""}`,"tiny")}</span></div><div class="source-layout"><div class="tool-grid">${cards}</div><article class="panel panel-inner tool-details"><div class="panel-header"><span class="tool-icon large">${sourceLogo(active)}</span><span class="status-pill">${sourceStatus(active,scan.scanning)}</span></div><h2>${esc(active.source)}</h2><p class="subtext">已计量Token</p><strong class="detail-num">${active.events?fmt(active.tokens):"待取得"}</strong><dl><dt>来源文件</dt><dd>${fmt(active.files)}</dd><dt>用量记录</dt><dd>${fmt(active.events)}</dd><dt>记录范围</dt><dd>${esc(active.first?`${active.first} 至 ${active.last||active.first}`:"待确定")}</dd></dl><p class="source-note">${esc(note)}</p>${btn("设置来源目录",`data-root-editor="${esc(rootName)}"`,"tiny root-edit")}</article></div><p class="footnote">${esc([scan.message,scan.updated&&`最近更新 ${scan.updated}`].filter(Boolean).join(" · "))}</p></div>`;
 }
+function revealPriceSelection(previousScroll) {
+ const viewport = document.querySelector(".price-options");
+ if (!viewport?.clientHeight) return;
+ if (previousScroll !== undefined) viewport.scrollTop = previousScroll;
+ const selected = viewport.querySelector('[aria-pressed="true"]');
+ if (!selected) return;
+ const bounds = viewport.getBoundingClientRect();
+ const row = selected.getBoundingClientRect();
+ if (row.top < bounds.top) viewport.scrollTop += row.top - bounds.top;
+ else if (row.bottom > bounds.bottom) viewport.scrollTop += row.bottom - bounds.bottom;
+}
+
 function prices(d){
  const rows=list(d.prices),companies=[...new Set(rows.map(r=>r.company))];
  const filtered=rows.filter(r=>(!panels.vendor||r.company===panels.vendor)&&String(r.model).toLowerCase().includes(panels.search.toLowerCase()));
@@ -98,7 +112,28 @@ function prices(d){
   const rateRows=tiers.map(([label,r],i)=>[esc(p.peak?label:p.threshold!=null?(i?"输入>":"输入≤")+fmt(p.threshold):label),unitRate(r.input),unitRate(r.cached),unitRate(r.output),[["5分钟",r.write5],["30分钟",r.write30],["1小时",r.write1h],["12小时",r.write12h]].filter(pair=>pair[1]!=null).map(([key,v])=>`<span class="write-rate">${key} ${unitRate(v)}</span>`).join("")||"—"]);
   detail=`<article class="panel panel-inner price-detail"><p class="subtext">${esc(p.company)}</p><h2>${esc(p.model)}</h2><p class="price-status">${applicable?"当日适用费率":"当日费率待核"}</p><h3>${applicable?"适用价格":"最近核价参考"} · 美元/百万Token</h3>${table([["档位"],["输入",1],["缓存读",1],["输出",1],["缓存写入",1]],rateRows)}${p.peak?'<p class="source-note">北京时间周一至周五09:00–12:00、14:00–18:00为峰时（法定节假日除外），其余为谷时。按请求发生时刻选档。</p>':""}<dl><dt>使用日期</dt><dd>${esc(d.date)}</dd><dt>参考核价日期</dt><dd>${esc(p.checked||"未知")}</dd>${applicable?`<dt>适用日期</dt><dd>${esc(p.effectiveFrom||d.date)}${p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?" 至 "+esc(p.effectiveTo):""}</dd>`:""}</dl><p class="footnote">${applicable?"当日记录按对应费率与请求档位折算。":"缺少覆盖当日的依据时，Token保留，费用待核。"} ${link(p.evidenceUrl||p.url,"价格依据")} ${p.termsUrl?link(p.termsUrl,"计价条款"):""}</p></article>`;
  }
- return `<div class="stack"><div class="price-tools"><select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部公司")}</select><input type="search" id="price-search" placeholder="搜索模型" aria-label="搜索模型" value="${esc(panels.search)}">${btn(status.refreshing?"正在刷新…":"刷新官方价格",`data-action="refresh-prices" ${status.refreshing?"disabled":""}`,"tiny")}</div><div class="price-layout"><section class="panel price-list">${filtered.map(r=>`<button data-price="${esc(r.model)}" class="price-row ${r===active?"selected":""}"><span><b>${esc(r.model)}</b><small>${esc(r.company)}</small></span><span>${r.applicable?"当日可计价":"当日费率待核"}　›</span></button>`).join("")||'<div class="empty">没有匹配的模型。</div>'}</section>${detail}</div><p class="footnote">${esc(status.message||"")}</p></div>`;
+ const tools = `<div class="price-tools">
+   <select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部公司")}</select>
+   <input type="search" id="price-search" placeholder="搜索模型" aria-label="搜索模型" value="${esc(panels.search)}">
+   ${btn(status.refreshing?"正在刷新…":"刷新官方价格",`data-action="refresh-prices" ${status.refreshing?"disabled":""}`,"tiny")}
+ </div>`;
+ const note = status.message ? `<p class="footnote">${esc(status.message)}</p>` : "";
+ if (!active) return `<div class="stack pricing-page">${tools}<div class="panel empty">没有匹配的模型。</div>${note}</div>`;
+ const buttons = filtered.map(r => `<button type="button" data-price="${esc(r.model)}" class="price-row" aria-pressed="${r === active}">
+   <span><b>${esc(r.model)}</b><small>${esc(r.company)}</small></span>
+   <span class="price-row-status">${r.applicable ? "可计价" : "待核价"} <i aria-hidden="true">›</i></span>
+ </button>`).join("");
+ const choices = filtered.map(r => `<option value="${esc(r.model)}" ${r === active ? "selected" : ""}>${esc(r.model)} · ${esc(r.company)}</option>`).join("");
+ return `<div class="stack pricing-page">${tools}
+   <div class="price-layout">
+     <section class="panel price-list" aria-label="模型目录">
+       <div class="price-list-head"><h2>模型目录</h2><span>${filtered.length}个模型</span></div>
+       <div class="price-options">${buttons}</div>
+     </section>
+     <label class="panel price-picker" for="price-model">选择模型<select id="price-model">${choices}</select></label>
+     ${detail}
+   </div>${note}
+ </div>`;
 }
 
 

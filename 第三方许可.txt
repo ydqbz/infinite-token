@@ -1382,6 +1382,19 @@ SOFTWARE.
 
 应用识别图标与商标归相应权利人所有。
 
+以下图标用于在本地界面识别数据来源。文件位于源码/web/assets/。
+
+- OpenAI Codex（codex.png）取自Codex桌面客户端自带的应用图标。
+- Anthropic Claude Code（claude.png）取自Anthropic的Claude Code官方VS Code扩展。
+- Antigravity、Cursor、Visual Studio Code、TRAE CN、DeepSeek Harness
+  （antigravity.png、cursor.png、vscode.png、trae.png、harness.png）取自相应Windows客户端的程序图标。
+- ChatGPT、Claude桌面、Gemini、Kimi、豆包
+  （chatgpt-desktop.png、claude-desktop.png、gemini-desktop.png、kimi-desktop.png、doubao-desktop.png）
+  沿用项目已保存的相应桌面应用图标。
+- GitHub Copilot（github-copilot.svg）来自GitHub Octicons，许可见上文及web/assets/octicons-LICENSE.txt。
+
+file-import.svg为本项目的文件导入图标。
+
 Zstandard native library 1.6.0
 https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE
 

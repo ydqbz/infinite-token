@@ -69,6 +69,7 @@ function initControls(){
  handle.addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","ArrowDown","ArrowUp"].includes(e.key)||dialog.classList.contains("maximized"))return;e.preventDefault();const r=dialog.getBoundingClientRect();
  setDrawerSize(r.width+(e.key==="ArrowLeft"?20:e.key==="ArrowRight"?-20:0),r.height+(e.key==="ArrowDown"?20:e.key==="ArrowUp"?-20:0));const b=dialog.getBoundingClientRect();savePreference({drawerWidth:Math.round(b.width),drawerHeight:Math.round(b.height)});});
  window.addEventListener("resize",redrawSize);
+ window.addEventListener("resize",()=>{if(state.view==="prices")revealPriceSelection();});
  document.addEventListener("pointerdown",e=>{if(!e.target.closest(".date-control"))closeCal(false);});
  document.addEventListener("keydown",e=>{if($("calendar").hidden)return;if(e.key==="Escape"){e.preventDefault();closeCal();return;}
  const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[e.key],day=e.target.dataset.calendarDay;
@@ -94,6 +95,7 @@ function initControls(){
  if(e.target.id==="cal-month"){if(/^\d{4}-\d{2}$/.test(v)&&v<=($("date").max||localDate()).slice(0,7)){month=v;paintCalendar();}return;}
  if(e.target.id==="page-size"){panels.pageSize=Number(v);panels.page=0;savePreference({pageSize:panels.pageSize});}
  else if(e.target.id==="price-company"){panels.vendor=v;panels.priceModel="";}
+ else if(e.target.id==="price-model")panels.priceModel=v;
  else if(e.target.id==="flow-days"){panels.flowDays=Number(v);panels.flowProject=null;panels.flowModel=0;}
  else return;render();
  });

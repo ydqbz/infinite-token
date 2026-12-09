@@ -213,10 +213,11 @@ function render(){
   content.setAttribute("aria-busy","false");
   if(markup===lastMarkup)return;
   const focus=content.contains(document.activeElement)?focusKey(document.activeElement):"";
+  const priceScroll=state.view==="prices" ? content.querySelector(".price-options")?.scrollTop : undefined;
   lastMarkup=markup;
   content.innerHTML=markup;
   if(focus)content.querySelector(focus)?.focus({preventScroll:true});
-
+  if(state.view==="prices")revealPriceSelection(priceScroll);
 }
 function drawer(title,body){
   $("drawer-title").textContent=title;$("drawer-body").innerHTML=body;
