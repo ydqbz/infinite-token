@@ -1,0 +1,328 @@
+"""Official USD list rates per million tokens. The embedded snapshot is dated,
+not an assertion about historical invoices. Only exact model IDs are matched.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+
+URLS = {
+    "OpenAI": "https://developers.openai.com/api/docs/pricing",
+    "Anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "Google": "https://aistudio.google.com/docs/pricing",
+}
+SNAPSHOT = "2026-12-09"
+LABELS = {
+    "input": "普通输入", "cached": "缓存读取", "output": "输出（含推理）",
+    "write5": "缓存写入（5分钟）", "write1h": "缓存写入（1小时）",
+    "write30": "缓存写入（30分钟）", "write12h": "缓存写入（12小时）",
+}
+LOCK = threading.Lock()
+OPEN_FIELDS = ("input", "output", "cached", "write30", "write12h")
+CLAUDE_FIELDS = ("input", "write5", "write1h", "cached", "output")
+GOOGLE_FIELDS = ("input", "output", "cached")
+
+
+def _seed():
+    rows = []
+
+    def add(company, model, fields, values, *, threshold=None, long=None, title=None):
+        row = dict.fromkeys(LABELS)
+        row.update(zip(fields, values))
+        row.update(model=model, company=company, url=URLS[company], checked=SNAPSHOT,
+                   threshold=threshold, long=dict(zip(fields, long)) if long else None,
+                   title=title or model, basis="标准API文本Token等值")
+        rows.append(row)
+
+    for model, short, long in (
+        ("gpt-6.2-astra", (8, 40, .4, 10, 20), (16, 60, .8, 20, 40)),
+        ("gpt-6.2-sol", (2, 10, .1, 2.5, 5), (4, 15, .2, 5, 10)),
+        ("gpt-6-astra", (10, 50, 1, 12.5, 25), (20, 75, 2, 25, 50)),
+        ("gpt-6.1-sol", (2, 10, .1, 2.5, 5), (4, 15, .2, 5, 10)),
+        ("gpt-6.1-terra", (1, 5, .05, 1.25, 2.5), (2, 7.5, .1, 2.5, 5)),
+        ("gpt-6-sol", (2, 10, .2, 2.5, 5), (4, 15, .4, 5, 10)),
+        ("gpt-5.6-sol", (5, 30, .5, 6.25, 12.5), (10, 45, 1, 12.5, 25)),
+        ("gpt-5.6-terra", (2, 12, .2, 2.5, 5), (4, 18, .4, 5, 10)),
+        ("gpt-5.5", (5, 30, .5, None, None), (10, 45, 1, None, None)),
+        ("gpt-5.4", (2.5, 15, .25, None, None), (5, 22.5, .50, None, None)),
+    ):
+        add("OpenAI", model, OPEN_FIELDS, short, threshold=272000, long=long)
+    for model, values in (
+        ("gpt-5.4-mini", (.75, 4.5, .075)), ("gpt-5.2", (1.75, 14, .175)),
+        ("gpt-5.1", (1.25, 10, .125)), ("gpt-4o", (2.5, 10, 1.25)),
+    ):
+        add("OpenAI", model, OPEN_FIELDS[:3], values)
+    for model, title, values in (
+        ("claude-fable-5-2", "Claude Fable 5.2", (8, 10, 16, .20, 40)),
+        ("claude-opus-5-5", "Claude Opus 5.5", (4, 5, 8, .20, 20)),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5", (2, 2.5, 4, .10, 10)),
+        ("claude-opus-4-6", "Claude Opus 4.6", (5, 6.25, 10, .50, 25)),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6", (3, 3.75, 6, .30, 15)),
+        ("claude-haiku-4-5-20251001", "Claude Haiku 4.5", (1, 1.25, 2, .10, 5)),
+        ("claude-haiku-4-5", "Claude Haiku 4.5", (1, 1.25, 2, .10, 5)),
+    ):
+        add("Anthropic", model, CLAUDE_FIELDS, values, title=title)
+    add("Anthropic", "claude-haiku-5-5", CLAUDE_FIELDS, (.10, .125, .20, .01, .50),
+        title="Claude Haiku 5.5", threshold=100000, long=(.50, .625, 1, .05, 2.5))
+    add("Google", "gemini-3.1-pro-preview", GOOGLE_FIELDS, (2, 12, .20),
+        threshold=200000, long=(4, 18, .40))
+    add("Google", "gemini-3-flash-preview", GOOGLE_FIELDS, (.50, 3, .05))
+    add("Google", "gemini-3.5-flash-lite", GOOGLE_FIELDS, (.30, 2.5, .03))
+    return rows
+
+
+def _read_json(file, default):
+    try:
+        return json.loads(file.read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _atomic_json(file, value):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file.parent,
+                                     delete=False, suffix=".tmp") as handle:
+        name = handle.name
+        try:
+            json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            handle.close()
+            Path(name).unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(name, file)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def catalog(data_dir):
+    state = _read_json(Path(data_dir) / "price-catalog.json", {})
+    stored = state.get("catalog", []) if isinstance(state, dict) else []
+    known = {r["model"]: r for r in _seed()}
+    for row in stored if isinstance(stored, list) else []:
+        if isinstance(row, dict) and row.get("model") in known:
+            old = known[row["model"]]
+            if row.get("company") == old["company"] and row.get("checked", "") >= old["checked"]:
+                known[row["model"]] = row
+    return list(known.values())
+
+
+def status(data_dir):
+    state = _read_json(Path(data_dir) / "price-catalog.json", {})
+    default = {"checked": SNAPSHOT, "attempted": None, "state": "bundled",
+               "message": f"内置官方价目 · 核价日{SNAPSHOT}"}
+    return state.get("status", default) if isinstance(state, dict) else default
+
+
+def quote(event, catalog):
+    model = event.get("model")
+    row = next((r for r in catalog if r["model"] == model), None)
+    result = {"cost": None, "items": [], "company": row["company"] if row else "未知",
+              "url": row["url"] if row else "", "checked": row["checked"] if row else ""}
+
+    def pending(reason):
+        return dict(result, note=reason)
+
+    if row is None:
+        return pending("待计价：原始模型ID尚无已核实的官方费率")
+    if event.get("complete") is not True:
+        return pending("待计价：原始用量分项不完整")
+    amounts = {k: event.get(k, 0) for k in LABELS}
+    total = event.get("total")
+    if (type(total) is not int or total < 0 or
+            any(type(v) is not int or v < 0 for v in amounts.values())):
+        return pending("待计价：计数无效")
+    if event.get("unknown_write", 0):
+        return pending("待计价：写入缓存的保留时长未知")
+    if sum(amounts.values()) != total:
+        return pending("待计价：分项与总Token数不一致")
+    input_count = total - amounts["output"]
+    rates = row
+    band = ""
+    if row["threshold"] is not None and input_count > row["threshold"]:
+        if event.get("single_request") is not True:
+            return pending("待计价：合并记录超出长度门槛，无法判断各次请求的价格档位")
+        rates = row["long"]
+        band = " · 长上下文档"
+    for key, count in amounts.items():
+        if not count:
+            continue
+        rate = rates.get(key)
+        if rate is None:
+            return pending("待计价：缺少适用的" + LABELS[key] + "单价")
+        result["items"].append({"label": LABELS[key], "tokens": count,
+                                "rate": rate, "cost": count * rate / 1_000_000})
+    result["cost"] = sum(item["cost"] for item in result["items"])
+    result["note"] = f"按{row['checked']}核价的标准API文本Token折算{band}，仅含记录中的Token分项"
+    return result
+
+
+def _fetch(url):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) InfiniteToken/1.0",
+        "Accept": "text/markdown,text/html;q=0.9",
+        "Accept-Language": "en-US,en;q=0.8",
+    }
+    # The canonical page also serves Markdown through content negotiation.
+    for endpoint in (url + ".md", url):
+        try:
+            with urlopen(Request(endpoint, headers=headers), timeout=8) as response:
+                final = urlsplit(response.geturl())
+                if final.scheme != "https" or final.hostname != urlsplit(url).hostname:
+                    raise ValueError("官网重定向至其他站点")
+                raw = response.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise ValueError("价格页超出读取上限")
+            text = raw.decode("utf-8")
+            if text.lstrip().startswith("<"):
+                raise ValueError("官网未返回可验证的Markdown价目")
+            return text
+        except (OSError, ValueError):
+            if endpoint == url:
+                raise
+
+
+def _dollars(cell):
+    clean = re.sub(r"<sup>\d+</sup>", "", cell).strip()
+    if clean == "-":
+        return None
+    match = re.fullmatch(r"\$(\d+(?:\.\d+)?)(?: / MTok)?", clean)
+    if not match:
+        raise ValueError("价格格式变动")
+    return float(match.group(1))
+
+
+def _table(text, heading, expected_header):
+    start = text.index(heading) + len(heading)
+    section = re.split(r"(?m)^#{1,3} ", text[start:], maxsplit=1)[0]
+    lines = [tuple(x.strip() for x in line.strip("|").split("|"))
+             for line in section.splitlines() if line.startswith("|")]
+    if expected_header not in lines:
+        raise ValueError("官网表头变动")
+    return lines
+
+
+def _openai(text, row):
+    short_header = ("Model", "Input", "Output", "Cached input")
+    long_header = ("Model",) + tuple(f"{size} context {kind}" for size in ("Short", "Long")
+                                     for kind in ("input", "output", "cached input", "30m write", "12h write"))
+    header = long_header if row["threshold"] else short_header
+    lines = _table(text, "### Standard pricing data", header)
+    lines = lines[lines.index(header) + 2:]
+    for cells in lines:
+        if cells[0] == "Model":
+            break
+        if cells[0] not in (row["model"], row["model"] + " (<272K context length)"):
+            continue
+        if len(cells) != len(header):
+            break
+        values = [_dollars(cell) for cell in cells[1:]]
+        if row["threshold"]:
+            return dict(zip(OPEN_FIELDS, values[:5])), dict(zip(OPEN_FIELDS, values[5:]))
+        return dict(zip(OPEN_FIELDS[:3], values)), None
+    raise ValueError("未识别标准价目行")
+
+
+def _anthropic(text, row):
+    header = ("Model", "Base input tokens", "5m cache writes", "1h cache writes",
+              "Cache hits and refreshes", "Output tokens")
+    lines = _table(text, "## Model pricing", header)
+    def values(name):
+        cells, = [c for c in lines if c[0] == name and len(c) == len(header)]
+        return dict(zip(CLAUDE_FIELDS, map(_dollars, cells[1:])))
+    name = row["title"]
+    if row["threshold"]:
+        return values(name + " (for prompts up to 100,000 tokens)"), values(name + " (for prompts over 100,000 tokens)")
+    return values(name), None
+
+
+def _google(text, row):
+    # Read only the paid cell of the Standard tab within the exact model section.
+    matching = re.search(r'(?m)^## [^\n]+\{\% id="' + re.escape(row["model"]) + r'" \%\}\s*$', text)
+    if not matching:
+        raise ValueError("找不到模型段落")
+    section = re.split(r"(?m)^## ", text[matching.end():], maxsplit=1)[0]
+    table = section.split('{% tab title="Standard" %}', 1)[1].split("{% /table %}", 1)[0]
+    if "Paid Tier, per 1M tokens in USD" not in table:
+        raise ValueError("官网计费单位变动")
+    ranks = {}, {}
+    groups = re.split(r"(?m)^ *---\s*$", table)
+    for key, prefix in (("input", "Input price"), ("output", "Output price"), ("cached", "Context caching price")):
+        group, = [g for g in groups if re.match(r"^\s*\* "+prefix+r"(?:\s*\([^\n]*\))?\s*\n", g)]
+        columns = re.split(r"(?m)^ *\* ", group.strip())
+        if len(columns) != 4:
+            raise ValueError("Google价目列数变动")
+        paid = [line.strip() for line in columns[-1].splitlines() if line.strip()]
+        if row["threshold"]:
+            for index, operator in enumerate(("<=", ">")):
+                match = re.fullmatch(r"\$(\d+(?:\.\d+)?), prompts " + operator + r" 200k(?: tokens)?", paid[index])
+                if not match:
+                    raise ValueError("Google上下文档位变动")
+                ranks[index][key] = float(match.group(1))
+        else:
+            match = re.fullmatch(r"\$(\d+(?:\.\d+)?)(?: \(text(?: / image / video(?: / audio)?)?\))?", paid[0])
+            if not match or any("prompt" in x.lower() for x in paid):
+                raise ValueError("Google文本费率变动")
+            ranks[0][key] = float(match.group(1))
+    return ranks[0], ranks[1] or None
+
+
+PARSERS = {"OpenAI": _openai, "Anthropic": _anthropic, "Google": _google}
+
+
+def _refresh_company(company, records, day):
+    try:
+        document = _fetch(URLS[company])
+    except (OSError, ValueError) as exc:
+        return {}, f"{company}无法读取官网（{type(exc).__name__}）"
+    changed = {}
+    for row in records:
+        try:
+            short, long = PARSERS[company](document, row)
+            if short.get("input") is None or short.get("output") is None:
+                continue
+            changed[row["model"]] = dict(row, **short, long=long, checked=day)
+        except (ValueError, IndexError, KeyError):
+            continue
+    missing = len(records) - len(changed)
+    return changed, (f"{company}有{missing}条费率未确认" if missing else "")
+
+
+def refresh(data_dir):
+    """Refresh each vendor independently and persist an atomic last-good catalog."""
+    directory = Path(data_dir)
+    with LOCK:
+        previous = catalog(directory)
+        stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
+        day = stamp[:10]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            tasks = [pool.submit(_refresh_company, company, [r for r in previous if r["company"] == company], day)
+                     for company in URLS]
+            updates, messages = {}, []
+            for task in tasks:
+                changed, problem = task.result()
+                updates.update(changed)
+                if problem:
+                    messages.append(problem)
+        rows = [updates.get(r["model"], r) for r in previous]
+        message = f"已核实{len(updates)}/{len(rows)}条官方标准费率"
+        if messages:
+            message += "；" + "；".join(messages) + "。未核实项保留最近快照"
+        outcome = {"checked": min(r["checked"] for r in rows), "attempted": stamp,
+                   "state": ("ok" if not messages else ("partial" if updates else "failed")), "message": message}
+        result = {"status": outcome, "catalog": rows}
+        if updates:
+            _atomic_json(directory / "price-history" / (day + ".json"), result)
+        _atomic_json(directory / "price-catalog.json", result)
+        return outcome

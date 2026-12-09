@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Infinite Token</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <aside class="sidebar" aria-label="侧边栏">
+    <div class="brand">Infinite Token</div>
+    <nav id="navigation" aria-label="主要导航"></nav>
+    <div class="workspace"><span class="icon" aria-hidden="true">&#xE8B7;</span>本地工作区</div>
+  </aside>
+  <main id="main" tabindex="-1">
+    <header class="topbar">
+      <h1 id="title">用量总览</h1>
+      <div class="top-actions">
+        <span class="connection" id="connection" role="status">正在读取</span>
+        <label class="date-control"><span class="sr-only">选择统计日期</span><input id="date" type="date" required></label>
+      </div>
+    </header>
+    <div id="content" aria-busy="true"><div class="panel empty">正在读取本地账本…</div></div>
+  </main>
+  <dialog id="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-head"><h2 id="drawer-title"></h2><button class="close" id="close-drawer" aria-label="关闭详情">×</button></div>
+    <div id="drawer-body"></div>
+  </dialog>
+  <div class="toast" id="toast" role="status"></div>
+</body>
+</html>

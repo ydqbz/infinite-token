@@ -1,0 +1,230 @@
+"""Infinite Token 1.0.0 — local Windows desktop launcher and loopback API."""
+import argparse
+import datetime as dt
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from ledger import Ledger, ZONE
+
+VERSION = "1.0.0"
+BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
+WEB = Path(__file__).resolve().parent / "web"
+HEARTBEAT = b"""(() => {
+const visit = crypto.randomUUID();
+function ping() {fetch('/api/heartbeat',{method:'POST',headers:{'X-Infinite-Token':'1'},cache:'no-store'}).catch(()=>{});}
+ping();setInterval(ping,25000);document.addEventListener('visibilitychange',ping);
+})();"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def send_content(self,data,mime,status=200):
+        self.send_response(status)
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(data)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Frame-Options","DENY")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+            pass
+
+    def result(self,obj,status=200):
+        self.send_content(json.dumps(obj,ensure_ascii=False,allow_nan=False).encode(),"application/json; charset=utf-8",status)
+
+    def same_host(self):
+        return self.headers.get("Host") == self.server.address
+
+    def do_GET(self):
+        if not self.same_host():
+            return self.result({"error":"地址无效"},403)
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            if path == "/api/health":
+                return self.result({"name":"Infinite Token","version":VERSION,"instance":self.server.instance})
+            if path == "/api/status":
+                return self.result(self.server.ledger.status())
+            if path in ("/api/data","/api/receipt"):
+                today = dt.datetime.now(ZONE).date().isoformat()
+                day = dt.date.fromisoformat(query.get("date",[today])[0]).isoformat()
+                if path == "/api/data":
+                    days = min(366,max(1,int(query.get("days",["7"])[0])))
+                    return self.result(self.server.ledger.data(day,days))
+                return self.result(self.server.ledger.receipt(day,query.get("model",[None])[0],
+                    query.get("source",[None])[0],query.get("period",["day"])[0]))
+            if path == "/lifecycle.js":
+                return self.send_content(HEARTBEAT,"text/javascript")
+            file = (WEB / urllib.parse.unquote(path).lstrip("/")).resolve()
+            if path == "/":
+                file = WEB / "index.html"
+            if not file.is_relative_to(WEB.resolve()) or not file.is_file():
+                return self.result({"error":"资源不存在"},404)
+            data = file.read_bytes()
+            if file.name == "index.html":
+                self.server.last_visit = time.monotonic()
+                data = data.replace(b"</body>",b'<script src="/lifecycle.js"></script></body>')
+            mime = {".js":"text/javascript",".css":"text/css",".html":"text/html",
+                    ".svg":"image/svg+xml"}.get(file.suffix,mimetypes.guess_type(file.name)[0] or "application/octet-stream")
+            self.send_content(data,mime)
+        except (ValueError,OverflowError):
+            self.result({"error":"日期、时间范围或数值无效"},400)
+        except Exception as exc:
+            self.result({"error":"读取失败","type":type(exc).__name__},500)
+
+    def do_POST(self):
+        if not self.same_host() or self.headers.get("X-Infinite-Token") != "1" or self.headers.get("Origin") not in (None,self.server.url):
+            return self.result({"error":"仅接受本地应用操作"},403)
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/heartbeat":
+            self.server.last_visit = time.monotonic()
+            return self.result({"ok":True})
+        if path == "/api/scan":
+            return self.result(self.server.ledger.request_scan(),202)
+        if path == "/api/prices/refresh":
+            return self.result(self.server.ledger.refresh_prices(),202)
+        self.result({"error":"操作不存在"},404)
+
+
+def open_window(url):
+    for root in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
+        if os.environ.get(root):
+            edge = Path(os.environ[root]) / "Microsoft/Edge/Application/msedge.exe"
+            if edge.is_file():
+                subprocess.Popen([str(edge),"--app="+url,"--window-size=1400,900","--no-first-run"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+    webbrowser.open(url)
+
+
+def needs_refresh(ledger):
+    status = ledger.price_status()
+    stamp = status.get("attempted") or status.get("checked")
+    if stamp:
+        try:
+            previous = dt.datetime.fromisoformat(str(stamp).replace("Z","+00:00"))
+            if previous.tzinfo is None:
+                previous = previous.replace(tzinfo=ZONE)
+            return dt.datetime.now(ZONE) - previous >= dt.timedelta(hours=24)
+        except ValueError:
+            pass
+    return True
+
+
+def maintain(server,standalone,auto_prices):
+    last_scan = last_price = time.monotonic()
+    while not server.stopping.wait(5):
+        moment = time.monotonic()
+        if standalone and moment-server.last_visit > 180 and not server.ledger.status()["scanning"] and not server.ledger.price_busy:
+            server.shutdown()
+            return
+        if moment-last_scan >= 180:
+            server.ledger.request_scan()
+            last_scan = moment
+        if auto_prices and moment-last_price >= 3600:
+            if needs_refresh(server.ledger):
+                server.ledger.refresh_prices()
+            last_price = moment
+
+
+def previous_instance(path):
+    try:
+        state = json.loads(path.read_text(encoding="utf8"))
+        port = int(state["port"])
+        url = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url+"/api/health",timeout=1) as reply:
+            obj = json.load(reply)
+        if obj.get("instance")==state.get("instance") and obj.get("name")=="Infinite Token":
+            return url
+    except (OSError,ValueError,KeyError):
+        pass
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Infinite Token V"+VERSION)
+    parser.add_argument("--data-dir",type=Path,default=BASE/"数据")
+    parser.add_argument("--no-browser",action="store_true")
+    parser.add_argument("--no-price-refresh",action="store_true")
+    parser.add_argument("--port",type=int,default=0)
+    parser.add_argument("--port-file",type=Path)
+    parser.add_argument("--version",action="version",version=VERSION)
+    args = parser.parse_args()
+    args.data_dir.mkdir(parents=True,exist_ok=True)
+    descriptor = args.data_dir / "instance.json"
+    # Windows automatically releases the byte-range lock if a process exits abruptly.
+    lock = (args.data_dir / "instance.lock").open("a+b")
+    if os.name == "nt":
+        import msvcrt
+        if not lock.seek(0,2):
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:
+            for _ in range(30):
+                existing = previous_instance(descriptor)
+                if existing:
+                    if not args.no_browser:
+                        open_window(existing)
+                    if args.port_file:
+                        args.port_file.write_text(existing,encoding="utf8")
+                    return
+                time.sleep(.15)
+            raise RuntimeError("同一数据目录的程序正在启动，请稍后再打开。")
+    with lock, ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
+        server.daemon_threads = True
+        server.address = f"127.0.0.1:{server.server_address[1]}"
+        server.url = "http://"+server.address
+        server.instance = secrets.token_hex(16)
+        server.stopping = threading.Event()
+        server.last_visit = time.monotonic()
+        server.ledger = Ledger(args.data_dir)
+        descriptor.write_text(json.dumps(dict(port=server.server_port,instance=server.instance)),encoding="utf8")
+        if args.port_file:
+            args.port_file.write_text(server.url,encoding="utf8")
+        server.ledger.request_scan()
+        if not args.no_price_refresh and needs_refresh(server.ledger):
+            server.ledger.refresh_prices()
+        threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()
+        if not args.no_browser:
+            open_window(server.url)
+        try:
+            server.serve_forever(poll_interval=.3)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stopping.set()
+            descriptor.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        if os.name == "nt" and getattr(sys,"frozen",False):
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0,str(error),"Infinite Token启动失败",0x10)
+        else:
+            raise
+
