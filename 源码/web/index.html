@@ -5,30 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Infinite Token</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="/assets/app.ico">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script src="/pages.js" defer></script>
+  <script src="/controls.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">跳到主要内容</a>
   <aside class="sidebar" aria-label="侧边栏">
-    <div class="brand">Infinite Token</div>
+    <div class="brand"><img src="/assets/brand.svg" alt=""><span>Infinite Token</span></div>
     <nav id="navigation" aria-label="主要导航"></nav>
-    <div class="workspace"><span class="icon" aria-hidden="true">&#xE8B7;</span>本地工作区</div>
+    <div class="workspace" id="today-summary"></div>
   </aside>
   <main id="main" tabindex="-1">
     <header class="topbar">
-      <h1 id="title">用量总览</h1>
+      <div><h1 id="title">用量总览</h1><p id="subtitle" class="subheading"></p></div>
       <div class="top-actions">
         <span class="connection" id="connection" role="status">正在读取</span>
-        <label class="date-control"><span class="sr-only">选择统计日期</span><input id="date" type="date" required></label>
+        <div class="date-control"><input id="date" type="date" hidden><button id="previous-date" aria-label="前一天">‹</button><button id="open-calendar" aria-haspopup="dialog" aria-expanded="false">选择日期</button><button id="next-date" aria-label="后一天">›</button><button id="today">今天</button><div id="calendar" role="dialog" aria-label="选择统计日期" hidden></div></div>
       </div>
     </header>
     <div id="content" aria-busy="true"><div class="panel empty">正在读取本地账本…</div></div>
   </main>
   <dialog id="drawer" aria-labelledby="drawer-title">
-    <div class="drawer-head"><h2 id="drawer-title"></h2><button class="close" id="close-drawer" aria-label="关闭详情">×</button></div>
-    <div id="drawer-body"></div>
+    <div class="drawer-head"><h2 id="drawer-title"></h2><div class="drawer-controls"><button id="maximize-drawer" title="最大化详情" aria-label="最大化详情">⛶</button><button class="close" id="close-drawer" aria-label="关闭详情">×</button></div></div>
+    <div id="drawer-body"></div><button id="resize-drawer" aria-label="调整窗口宽高，使用方向键微调" title="拖动调整宽高，方向键微调">◣</button>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
 </body>

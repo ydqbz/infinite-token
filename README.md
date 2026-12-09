@@ -1,23 +1,67 @@
-# Infinite Token v1.0.1
+# Infinite Token
 
-Windows x64本地模型用量账本，支持按天查看Token、模型、项目及按公开标准API费率估算的美元金额。[下载本版Windows便携包](https://github.com/ydqbz/infinite-token/releases/download/v1.0.1/Infinite-Token-v1.0.1-Windows-x64.zip) · [查看版本说明](https://github.com/ydqbz/infinite-token/releases/tag/v1.0.1)
+Infinite Token是一个Windows本地用量账本。它从开发工具留下的计量记录中提取模型、日期和Token数，让你查到某天用了哪些模型、哪个项目用得最多，以及这些调用按当日公开API费率约合多少美元。
 
-## 使用
+[下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/download/v1.1.0/Infinite-Token-v1.1.0-Windows-x64.zip) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
 
-完整解压，在可写目录中双击`Infinite Token.exe`。程序会在本机扫描Codex、Claude Code等支持的来源。“数据来源”显示读取进度与用量缺口。兼容的Antigravity、Cursor存储可提供计量，其他工具可通过UTF-8编码的CSV补充用量。账本保存在程序旁的`数据/`。
+![Infinite Token首页，展示虚构的三个模型、每日费用趋势和工具用量占比](docs/preview.png)
 
-历史用量按最近核实的标准API费率折算。收据列出普通输入、缓存、输出等分项；缺少依据的记录显示待计价。
+*上图使用演示数据。*
 
-本版修复了Codex父子会话错归、部分漏记和CSV更正后的计价问题。首次启动可从相邻的`V1.0.0/数据/`迁移账本。
+## 第一次打开
 
-## 源码与构建
+1. 将Windows x64便携包完整解压到可写目录，双击`Infinite Token.exe`。
+2. 打开“数据来源”，查看扫描进度和每个工具的计量状态。日常使用时约每3分钟检查变更，也可以手动重扫。
+3. 回到“用量总览”，点选日期查看当日Token与API折算费用。点“查看当日收据”可以复核金额。侧栏底部始终显示北京时间今天的累计值。
 
-在仓库根目录用PowerShell执行，使用Python 3.13 x64。构建脚本先运行回归测试，再将可执行文件写入仓库根目录。
+桌面窗口使用Microsoft Edge WebView2。缺少可用运行时时，程序会用默认浏览器打开本机界面。
+
+## 可以查什么
+
+|问题|入口|
+|---|---|
+|过去一周或一个月，哪天用得最多？|在“用量总览”切换7天或30天，并选择Token或费用。|
+|同一个模型分别在哪些工具里使用？|在“模型明细”选公司、模型或工具，可切换单日与全部历史。|
+|哪个项目的Token占比和费用占比差得最多？|在“用量流向”对照两组百分比，点项目、再点模型，细看输入、缓存和输出。|
+|某天某笔费用是怎么算出来的？|打开费用收据，看计价分项、单价和适用日期。价格表可打开官方依据。|
+|记录来自哪里？|在“数据来源”点开工具，查看已发现文件、可读记录和用量缺口，或指定补充来源。|
+
+## 能读哪些来源
+
+|来源|可用计量|
+|---|---|
+|Codex、Claude Code|读取活跃或归档的Codex会话、Claude Code的项目及子代理日志，按响应或事件去重。|
+|DeepSeek Harness、Gemini CLI|从兼容的原生会话记录提取模型和用量。DeepSeek Harness也支持压缩记录。|
+|Antigravity、Cursor、TRAE|在兼容数据库或日志含Token分项时入账。受保护的TRAE存储可以补充可读导出。|
+|桌面客户端和其他工具|可显示已发现的安装或会话痕迹。缺少可核对的Token时，界面会说明计量状态。支持通过标准CSV补充有依据的用量。|
+
+将UTF-8编码的CSV放到`数据/导入/`后重新扫描。最少提供`id,timestamp,tool,model,total`五列，时间戳须带时区。同一工具内用稳定ID识别记录。仅补充自动采集未覆盖的调用。只知道总量时可留空分项，此时保留Token并显示待计价。
+
+## 历史价格与数据保存
+
+v1.1.0按调用发生日匹配同日核价快照或带生效日期的官方公告，并在有依据时区分长上下文、缓存写入时长及峰谷时段。若日期、模型或计价分项缺少依据，保留Token并标为待计价。存在部分覆盖时，金额表示已计价用量的小计；订阅、渠道折扣和实际账单可能采用不同口径。v1.0.x使用最近核实的费率折算历史用量。
+
+账本保存在程序旁的`数据/`目录。程序在本机解析日志，数据库保留模型、会话标识和项目路径等元数据。界面监听本机回环地址，更新费率时访问厂商公开文档。备份时，待本地服务退出后复制整个`数据/`目录。分享软件时使用Releases提供的干净压缩包。
+
+从v1.0.x升级时，把旧版目录按原名称`V1.0.1`或`V1.0.0`放在新版目录旁边，保留旧版下的`数据/`。新版首次启动时优先迁移V1.0.1的账本；已有新版账本时继续使用该账本。升级后历史金额会按新版的日期规则重新匹配。
+
+## 从源码运行
+
+以下命令在Windows PowerShell的仓库根目录运行，使用Python 3.13 x64。
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install zstandard pyinstaller
+.\.venv\Scripts\python.exe -m pip install zstandard
+.\.venv\Scripts\python.exe .\源码\app.py
+```
+
+构建便携EXE需要PyInstaller、64位.NET Framework C#编译器以及可访问NuGet的网络。构建脚本会运行回归测试，校验固定版本的WebView2 SDK，然后将`Infinite Token.exe`输出到仓库根目录。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pyinstaller
 .\源码\build.ps1 -Python (Resolve-Path .\.venv\Scripts\python.exe).Path
 ```
 
-直接从源码运行可执行`.\.venv\Scripts\python.exe .\源码\app.py`。自有源码采用MIT许可证。发行包中的依赖按各自许可证分发。[MIT许可证](LICENSE) · [第三方许可](第三方许可.txt)
+## 许可
+
+项目自有源码采用MIT许可证。发行包内组件按各自许可证分发。公开版使用文字缩写标识多数工具来源。[MIT许可证](LICENSE) · [第三方许可](第三方许可.txt)

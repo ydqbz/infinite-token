@@ -1,4 +1,4 @@
-"""One-time V1.0.0 transfer; the caller holds the destination instance lock."""
+"""Transfer a previous ledger while the caller holds the destination instance lock."""
 from __future__ import annotations
 
 import os
@@ -27,20 +27,25 @@ def _recognized(db):
             return False
         columns = db.execute(f'PRAGMA table_info("{name}")').fetchall()
         keys = tuple(r[1] for r in sorted(columns, key=lambda r: r[5]) if r[5])
-        if keys != primary or {r[1] for r in columns} != set(fields.split()):
+        names = {r[1] for r in columns}
+        if name == "files":
+            names.discard("present")  # Added by V1.0.1.
+        if keys != primary or names != set(fields.split()):
             return False
     return True
 
 
 def install_previous(base: Path, directory: Path) -> bool:
     """Publish a consistent backup last. Existing user files always win."""
-    source = Path(base).resolve().parent / "V1.0.0" / "数据"
     target = Path(directory).resolve()
     sqlite_name = "usage.sqlite3"
     current = target / sqlite_name
-    original = source / sqlite_name
-    if current.exists() or not original.is_file():
+    parent = Path(base).resolve().parent
+    candidates = [parent / version / "数据" for version in ("V1.0.1","V1.0.0")]
+    source = next((d for d in candidates if d != target and (d/sqlite_name).is_file()),None)
+    if current.exists() or source is None:
         return False
+    original = source / sqlite_name
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target, prefix=".migration-") as temp:
         stage = Path(temp)

@@ -56,10 +56,12 @@ class Ledger:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.filename = self.directory / "usage.sqlite3"
         self.lock = threading.Lock()
+        self._rescan_requested = False
         self.price_lock = threading.Lock()
         self.state = {"scanning": False, "message": "准备就绪", "updated": ""}
         self.price_busy = False
         self.catalog = pricing.catalog(self.directory)
+        self.rate_book = pricing.RateBook(self.directory,self.catalog)
         self._summary_lock = threading.Lock()
         self._summary = None
         with self.db() as db:
@@ -109,20 +111,23 @@ class Ledger:
         with self.lock:
             self.state.update(kwargs)
 
-    def _price(self, event):
-        quoted = pricing.quote(event, self.catalog)
+    def quote_event(self,event,day):
+        return pricing.quote_row(event,self.rate_book.lookup(event.get("model"),day))
+
+    def _price(self, event,day):
+        quoted = self.quote_event(event,day)
         cost = quoted.get("cost")
         if cost is not None and (not math.isfinite(cost) or cost < 0):
             raise ValueError("费率计算结果无效")
         return quoted.get("company") or "未知", cost
 
     def _sync_rates(self, db):
-        signature = "1.0.1:" + hashlib.sha256(json.dumps(self.catalog,sort_keys=True).encode()).hexdigest()
+        signature = "1.1.0-daily:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
         prior = db.execute("SELECT v FROM meta WHERE k='price_signature'").fetchone()
         if prior and prior[0] == signature:
             return
-        for row in db.execute("SELECT rowid,payload FROM events"):
-            company,cost = self._price(json.loads(row["payload"]))
+        for row in db.execute("SELECT rowid,day,payload FROM events"):
+            company,cost = self._price(json.loads(row["payload"]),row["day"])
             db.execute("UPDATE events SET company=?,cost=? WHERE rowid=?", (company,cost,row["rowid"]))
         db.execute("INSERT OR REPLACE INTO meta VALUES('price_signature',?)", (signature,))
         db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
@@ -131,16 +136,17 @@ class Ledger:
         # The file marker commits together with its rows. An interrupted scan retries
         # the entire file, and identical IDs never create a second ledger entry.
         with self.db() as db:
-            parse = extra_sources.parse_file if source in ("Cursor","外部用量","VS Code Chat") else adapters.parse_file
+            parse = extra_sources.parse_file if extra_sources.handles(source) else adapters.parse_file
             replaced_sessions = set()
             legacy = source == "Codex" and db.execute("SELECT 1 FROM legacy_codex LIMIT 1").fetchone()
             changes_before = db.total_changes
             for event in parse(source, path):
-                event_source = "外部用量 · " + event["tool"] if source == "外部用量" else source
+                imported = path.suffix.lower() == ".csv" and bool(event.get("tool"))
+                event_source = "外部用量 · " + event["tool"] if imported else source
                 event = dict(event, source=event_source)
                 key = event["key"]
                 tokens = int(event["total"])
-                if source == "外部用量" and key and tokens == 0:
+                if imported and key and tokens == 0:
                     db.execute("DELETE FROM events WHERE source=? AND uid=?", (event_source,str(key)))
                 if not key or tokens <= 0:
                     continue
@@ -157,7 +163,7 @@ class Ledger:
                     db.execute("DELETE FROM events WHERE source=? AND session=? AND json_extract(payload,'$.detail')=?",
                                (source,session,event.get("detail")))
                     replaced_sessions.add(session)
-                company, cost = self._price(event)
+                company, cost = self._price(event,day)
                 db.execute("""INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(source,uid) DO UPDATE SET day=excluded.day,
                     model=excluded.model,project=excluded.project,session=excluded.session,
@@ -188,9 +194,11 @@ class Ledger:
             db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                        (source,str(path),stat.st_size,version,""))
 
-    def request_scan(self):
+    def request_scan(self, after_current=False):
         with self.lock:
             if self.state["scanning"]:
+                if after_current:
+                    self._rescan_requested = True
                 return self.state.copy()
             self.state.update(scanning=True, message="正在查找本地用量记录")
         threading.Thread(target=self._scan, daemon=True, name="local-import").start()
@@ -199,8 +207,9 @@ class Ledger:
     def _scan(self):
         try:
             with self.worker_lock:
-                roots = dict(adapters.discover())
-                roots.update(extra_sources.discover(self.directory))
+                roots = {name:list(paths) for name,paths in adapters.discover().items()}
+                for name,paths in extra_sources.discover(self.directory).items():
+                    roots.setdefault(name,[]).extend(paths)
                 tasks, errors = [], collections.Counter()
                 with self.db() as db:
                     previous = {(r["source"],r["path"]):(r["size"],r["mtime"],r["error"])
@@ -209,7 +218,7 @@ class Ledger:
                     db.execute("UPDATE files SET present=0")
                     for source, paths in roots.items():
                         paths = list(dict.fromkeys(map(Path, paths)))
-                        note_fn = extra_sources.note if source in ("Cursor","外部用量","VS Code Chat") else getattr(adapters, "source_note", None)
+                        note_fn = extra_sources.note if extra_sources.handles(source) else getattr(adapters, "source_note", None)
                         note = note_fn(source) if callable(note_fn) else ""
                         db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?)",
                                    (source,len(paths),str(note or "")))
@@ -217,13 +226,14 @@ class Ledger:
                             db.execute("UPDATE files SET present=1 WHERE source=? AND path=?", (source,str(path)))
                             try:
                                 stat = path.stat()
-                                version = "1.0.1:" + str(stat.st_mtime_ns)
+                                generation = "1.1.0" if extra_sources.handles(source) else "1.0.1"
+                                version = generation + ":" + str(stat.st_mtime_ns)
                                 related = getattr(adapters,"related_files",None)
                                 if source == "Antigravity" and related:
                                     for other in sorted(related(source,path)):
                                         side = Path(other).stat()
                                         version += f":{side.st_size}:{side.st_mtime_ns}"
-                                if path.suffix in (".db",".vscdb"):
+                                if path.suffix.lower() in (".db",".vscdb",".sqlite",".sqlite3"):
                                     wal = Path(str(path)+"-wal")
                                     if wal.is_file():
                                         version += ":" + str(wal.stat().st_mtime_ns)
@@ -253,7 +263,12 @@ class Ledger:
         except Exception as exc:
             self._update(message=f"扫描中断（{type(exc).__name__}），可重新扫描")
         finally:
-            self._update(scanning=False)
+            with self.lock:
+                self.state["scanning"] = False
+                again = self._rescan_requested
+                self._rescan_requested = False
+            if again:
+                self.request_scan()
 
     def price_status(self):
         result = dict(pricing.status(self.directory))
@@ -274,14 +289,15 @@ class Ledger:
             # Network fetches do not occupy the SQLite writer or delay log discovery.
             pricing.refresh(self.directory)
             updated = pricing.catalog(self.directory)
+            book = pricing.RateBook(self.directory,updated)
             with self.worker_lock, self.price_lock:
-                old = self.catalog
-                self.catalog = updated
+                old = self.catalog,self.rate_book
+                self.catalog,self.rate_book = updated,book
                 try:
                     with self.db() as db:
                         self._sync_rates(db)
                 except Exception:
-                    self.catalog = old
+                    self.catalog,self.rate_book = old
                     raise
         except Exception as exc:
             self._update(message=f"更新价格未完成（{type(exc).__name__}），可重试")
@@ -320,7 +336,7 @@ class Ledger:
         start = day_value - dt.timedelta(days=days-1)
         with self.price_lock, self.db() as db:
             db.execute("BEGIN")
-            catalog = self.catalog
+            catalog = [self.rate_book.lookup(row["model"],day) for row in self.catalog]
             totals = empty_group()
             models, projects, sessions = {}, {}, {}
             for row in db.execute("SELECT source,model,project,session,tokens,company,cost FROM events WHERE day=?",(day,)):
@@ -377,24 +393,28 @@ class Ledger:
         with self.price_lock, self.db() as db:
             for rec in db.execute(query,args):
                 event = json.loads(rec["payload"])
-                quote = pricing.quote(event,self.catalog)
+                quote = self.quote_event(event,rec["day"])
                 key = (rec["model"],rec["source"])
                 row = rows.setdefault(key,empty_group(model=key[0],source=key[1],company=rec["company"],
-                    url=quote.get("url") or "",notes=set(),pieces={}))
+                    url=quote.get("url") or "",notes=set(),pieces={},evidence={}))
                 add(row,rec)
-                if quote.get("checked"):
-                    row["checked"] = quote["checked"]
+                if quote.get("cost") is not None:
+                    proof = {k:quote.get(k) for k in ("url","checked","effectiveFrom","effectiveTo","termsUrl")}
+                    row["evidence"][tuple(proof.values())] = proof
                 if quote.get("note"):
-                    row["notes"].add(quote["note"])
+                    row["notes"].add(quote["note"].split(" · ",1)[0])
                 for item in quote.get("items") or []:
                     label = item["label"]
                     rate = item.get("rate")
-                    band = "长上下文档" if "长上下文档" in quote.get("note","") else "标准档"
+                    band = quote.get("band","标准档")
                     part = row["pieces"].setdefault((label,rate,band),dict(label=label,tokens=0,cost=0,rate=rate,band=band))
                     part["tokens"] += item["tokens"]
                     part["cost"] += item["cost"] or 0
         for row in rows.values():
             row["items"] = list(row.pop("pieces").values())
             row["note"] = " · ".join(sorted(row.pop("notes")))
+            row["evidence"] = list(row["evidence"].values())
+            if len(row["evidence"])==1:
+                row.update(row["evidence"][0])
         return dict(date="全部历史" if period=="all" else day,rows=rank(rows.values()))
 

@@ -6,6 +6,41 @@ from ledger import Ledger
 
 
 class LedgerTests(unittest.TestCase):
+    def test_historical_prices_survive_refresh_and_reconcile_across_views(self):
+        import pricing
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            app = Ledger(directory)
+            file = directory/"usage.csv"
+            header = "id,timestamp,tool,model,total,input,cached,write5,write1h,output,project,session\n"
+            dates = ["2026-08-17","2026-08-21","2026-08-24"]
+            file.write_text(header+"".join(
+                f"{i},{day}T04:00:00Z,Editor,gpt-5.6-sol,100000,100000,0,0,0,0,P,S\n"
+                for i,day in enumerate(dates)), encoding="utf8")
+            with patch("adapters.discover",return_value={}), patch("extra_sources.discover",return_value={"外部用量":[file]}):
+                app._scan()
+            offers = pricing.catalog(directory)
+            offer = next(r for r in offers if r["model"]=="gpt-5.6-sol")
+            # Simulate next month's verified snapshot, then open an existing ledger.
+            pricing._atomic_json(directory/"price-history"/"2026-12-31.json",{
+                "catalog":[dict(offer,input=42,checked="2026-12-31")]})
+            app = Ledger(directory)
+            for day,cost,qty in zip(dates,[.5,0,.4],[100000,0,100000]):
+                data=app.data(day,10)
+                receipt=app.receipt(day)["rows"][0]
+                for group in [data["totals"],data["models"][0],data["projects"][0],data["sessions"][0],
+                              data["trend"][-1],receipt]:
+                    self.assertAlmostEqual(group["cost"],cost)
+                    self.assertEqual(group["pricedTokens"],qty)
+            history=app.receipt(dates[-1],period="all")["rows"][0]
+            self.assertAlmostEqual(history["cost"],.9)
+            self.assertEqual(history["tokens"],300000)
+            self.assertEqual(history["pricedTokens"],200000)
+            self.assertEqual({item["rate"] for item in history["items"]},{4,5})
+            self.assertEqual(len(history["evidence"]),2)
+            self.assertTrue(all(p["effectiveFrom"] and p["effectiveTo"] and p["url"] for p in history["evidence"]))
+            self.assertAlmostEqual(data["allModels"][0]["cost"],history["cost"])
+
     def test_csv_correction_reprices_unknown_model_and_zero_retracts_only_one_id(self):
         with tempfile.TemporaryDirectory() as td:
             directory = Path(td)

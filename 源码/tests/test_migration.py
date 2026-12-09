@@ -70,6 +70,20 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.install())
         self.assertFalse((self.target/"usage.sqlite3").exists())
 
+    def test_110_prefers_latest_ledger_and_keeps_101_files_layout(self):
+        old = self.start_database()
+        latest_dir = self.original.parent.parent / "V1.0.1" / "数据"
+        latest = latest_dir / "usage.sqlite3"
+        with closing(sqlite3.connect(latest)) as db:
+            old.backup(db)
+            db.execute("ALTER TABLE files ADD COLUMN present INTEGER NOT NULL DEFAULT 1")
+            db.execute("INSERT INTO meta VALUES('format_101','1')")
+            db.commit()
+        new = self.original.parent.parent / "V1.1.0"
+        self.assertTrue(migration.install_previous(new,new/"数据"))
+        with closing(sqlite3.connect(new/"数据"/"usage.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT v FROM meta WHERE k='format_101'").fetchone(),('1',))
+
     def test_copy_failure_prevents_publication_and_can_retry(self):
         self.start_database()
         (self.original/"price-catalog.json").write_text("{}")

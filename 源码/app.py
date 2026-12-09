@@ -17,8 +17,11 @@ from pathlib import Path
 
 from ledger import Ledger, ZONE
 import migration
+import extra_sources
+from flow import ProjectFlow
+from preferences import Preferences
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -63,12 +66,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result({"name":"Infinite Token","version":VERSION,"instance":self.server.instance})
             if path == "/api/status":
                 return self.result(self.server.ledger.status())
-            if path in ("/api/data","/api/receipt"):
+            if path == "/api/preferences":
+                return self.result(self.server.preferences.get())
+            if path == "/api/source-roots":
+                return self.result({"roots":extra_sources.read_roots(self.server.ledger.directory)})
+            if path in ("/api/data","/api/receipt","/api/flow"):
                 today = dt.datetime.now(ZONE).date().isoformat()
                 day = dt.date.fromisoformat(query.get("date",[today])[0]).isoformat()
-                if path == "/api/data":
+                if path in ("/api/data","/api/flow"):
                     days = min(366,max(1,int(query.get("days",["7"])[0])))
-                    return self.result(self.server.ledger.data(day,days))
+                    if path == "/api/flow":
+                        return self.result(self.server.flow.read(day,days))
+                    data = self.server.ledger.data(day,days)
+                    if day == data["today"]:
+                        data["todayTotals"] = data["totals"]
+                    else:
+                        with self.server.ledger.db() as db:
+                            data["todayTotals"] = dict(db.execute("""SELECT COALESCE(SUM(tokens),0) AS tokens,
+                                COALESCE(SUM(CASE WHEN cost IS NOT NULL THEN tokens ELSE 0 END),0) AS pricedTokens,
+                                COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events WHERE day=?""",(data["today"],)).fetchone())
+                    return self.result(data)
                 return self.result(self.server.ledger.receipt(day,query.get("model",[None])[0],
                     query.get("source",[None])[0],query.get("period",["day"])[0],query.get("company",[None])[0]))
             if path == "/lifecycle.js":
@@ -94,6 +111,24 @@ class Handler(BaseHTTPRequestHandler):
         if not self.same_host() or self.headers.get("X-Infinite-Token") != "1" or self.headers.get("Origin") not in (None,self.server.url):
             return self.result({"error":"仅接受本地应用操作"},403)
         path = urllib.parse.urlsplit(self.path).path
+        if path in ("/api/preferences","/api/source-roots"):
+            try:
+                size = int(self.headers.get("Content-Length","0"))
+                if not 0 < size <= 16384:
+                    return self.result({"error":"配置数据大小无效"},400)
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data,dict):
+                    raise ValueError("无效的配置")
+                if path == "/api/preferences":
+                    return self.result(self.server.preferences.save(data))
+                extra_sources.set_roots(self.server.ledger.directory, data["source"], data["paths"])
+                self.server.ledger.request_scan(after_current=True)
+                return self.result({"roots":extra_sources.read_roots(self.server.ledger.directory)})
+            except (ValueError,KeyError,TypeError,OSError) as exc:
+                return self.result({"error":str(exc)[:240]},400)
+        if path == "/api/window" and self.headers.get("X-App-Instance")==self.server.instance:
+            open_window(self.server.url,self.server.ledger.directory)
+            return self.result({"ok":True})
         if path == "/api/heartbeat":
             self.server.last_visit = time.monotonic()
             return self.result({"ok":True})
@@ -104,7 +139,12 @@ class Handler(BaseHTTPRequestHandler):
         self.result({"error":"操作不存在"},404)
 
 
-def open_window(url):
+def open_window(url,directory):
+    host = Path(__file__).resolve().parent / "native-host" / "InfiniteToken.Window.exe"
+    if os.name == "nt" and host.is_file():
+        subprocess.Popen([str(host),url,str(Path(directory).resolve()/"窗口缓存")],
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return
     for root in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
         if os.environ.get(root):
             edge = Path(os.environ[root]) / "Microsoft/Edge/Application/msedge.exe"
@@ -117,13 +157,15 @@ def open_window(url):
 
 def needs_refresh(ledger):
     status = ledger.price_status()
-    stamp = status.get("attempted") or status.get("checked")
+    stamp = status.get("attempted")
     if stamp:
         try:
             previous = dt.datetime.fromisoformat(str(stamp).replace("Z","+00:00"))
             if previous.tzinfo is None:
                 previous = previous.replace(tzinfo=ZONE)
-            return dt.datetime.now(ZONE) - previous >= dt.timedelta(hours=24)
+            moment = dt.datetime.now(ZONE)
+            retry_after = dt.timedelta(hours=1 if status.get("state") in ("failed","partial") else 24)
+            return moment.date() != previous.astimezone(ZONE).date() or moment - previous >= retry_after
         except ValueError:
             pass
     return True
@@ -139,7 +181,7 @@ def maintain(server,standalone,auto_prices):
         if moment-last_scan >= 180:
             server.ledger.request_scan()
             last_scan = moment
-        if auto_prices and moment-last_price >= 3600:
+        if auto_prices and moment-last_price >= 300:
             if needs_refresh(server.ledger):
                 server.ledger.refresh_prices()
             last_price = moment
@@ -189,7 +231,14 @@ def main():
                 existing = previous_instance(descriptor)
                 if existing:
                     if not args.no_browser:
-                        open_window(existing)
+                        try:
+                            state = json.loads(descriptor.read_text(encoding="utf8"))
+                            request = urllib.request.Request(existing+"/api/window",method="POST",data=b"",
+                                headers={"X-Infinite-Token":"1","X-App-Instance":state["instance"]})
+                            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=3):
+                                pass
+                        except (OSError,ValueError,KeyError):
+                            webbrowser.open(existing)
                     if args.port_file:
                         args.port_file.write_text(existing,encoding="utf8")
                     return
@@ -205,6 +254,8 @@ def main():
         if use_default:
             migration.install_previous(BASE,args.data_dir)
         server.ledger = Ledger(args.data_dir)
+        server.flow = ProjectFlow(server.ledger)
+        server.preferences = Preferences(args.data_dir)
         descriptor.write_text(json.dumps(dict(port=server.server_port,instance=server.instance)),encoding="utf8")
         if args.port_file:
             args.port_file.write_text(server.url,encoding="utf8")
@@ -213,7 +264,7 @@ def main():
             server.ledger.refresh_prices()
         threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()
         if not args.no_browser:
-            open_window(server.url)
+            open_window(server.url,args.data_dir)
         try:
             server.serve_forever(poll_interval=.3)
         except KeyboardInterrupt:

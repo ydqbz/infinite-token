@@ -82,7 +82,7 @@ def related_files(source, path):
 
 @contextlib.contextmanager
 def _stream(path):
-    if path.suffix != ".zst":
+    if path.suffix not in (".zst",".zstd"):
         with path.open("rb") as stream:
             yield stream
         return

@@ -16,12 +16,16 @@ from pathlib import Path
 from sys import float_info
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from html import unescape
+from functools import lru_cache
+import historical_rates
 
 
 URLS = {
     "OpenAI": "https://developers.openai.com/api/docs/pricing",
     "Anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
     "Google": "https://aistudio.google.com/docs/pricing",
+    "DeepSeek": historical_rates.DS_PRICES,
 }
 SNAPSHOT = "2026-12-09"
 LABELS = {
@@ -80,6 +84,9 @@ def _seed():
         threshold=200000, long=(4, 18, .40))
     add("Google", "gemini-3-flash-preview", GOOGLE_FIELDS, (.50, 3, .05))
     add("Google", "gemini-3.5-flash-lite", GOOGLE_FIELDS, (.30, 2.5, .03))
+    add("DeepSeek", "deepseek-flash", GOOGLE_FIELDS, (.15, .6, .003),
+        title="DeepSeek-V4.1-Flash")
+    rows[-1]["peak"] = dict(input=.30, cached=.006, output=1.20)
     return rows
 
 
@@ -121,7 +128,7 @@ def _valid_rates(rates, fields):
     return True
 
 
-def _restore_row(row, seed):
+def _restore_row(row, seed, earliest=SNAPSHOT):
     # Model identity, official URL, billing windows and units belong to this
     # version's schema. Only a complete, valid set of rates can replace them.
     date = row.get("checked")
@@ -130,10 +137,11 @@ def _restore_row(row, seed):
     except (TypeError, ValueError):
         return None
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-    if (date != checked.isoformat() or date < SNAPSHOT or checked > today or row.get("company") != seed["company"]
+    if (date != checked.isoformat() or date < earliest or checked > today or row.get("company") != seed["company"]
             or row.get("threshold") != seed["threshold"]):
         return None
-    fields = set({"OpenAI": OPEN_FIELDS, "Anthropic": CLAUDE_FIELDS, "Google": GOOGLE_FIELDS}[seed["company"]])
+    fields = set({"OpenAI": OPEN_FIELDS, "Anthropic": CLAUDE_FIELDS, "Google": GOOGLE_FIELDS,
+                  "DeepSeek": GOOGLE_FIELDS}[seed["company"]])
     if not _valid_rates(row, fields):
         return None
     long = row.get("long")
@@ -143,7 +151,12 @@ def _restore_row(row, seed):
         long = {key: long[key] for key in fields}
     elif long is not None:
         return None
-    return dict(seed, **{key: row[key] for key in fields}, checked=date, long=long)
+    result = dict(seed, **{key: row[key] for key in fields}, checked=date, long=long)
+    if seed.get("peak"):
+        if not _valid_rates(row.get("peak"), fields):
+            return None
+        result["peak"] = {k:row["peak"][k] for k in fields}
+    return result
 
 
 def _load(data_dir):
@@ -191,9 +204,64 @@ def status(data_dir):
     return _load(data_dir)[1]
 
 
+class RateBook:
+    """Immutable evidence index for a ledger generation. Observations cover one calendar day."""
+    def __init__(self, directory, current):
+        self.latest = {row["model"]:row for row in current}
+        seeds = {row["model"]:row for row in _seed()}
+        self.rules = historical_rates.schedules(seeds)
+        self.days = {}
+        self.conflicts = set()
+        for row in seeds.values():
+            self.days[(row["model"],row["checked"])] = row
+        root = Path(directory)
+        for path in sorted((root/"price-history").glob("????-??-??.json")):
+            document = _read_json(path,{})
+            if not isinstance(document,dict) or not isinstance(document.get("catalog"),list):
+                continue
+            for model in document.get("sameDayChanges",[]) if isinstance(document.get("sameDayChanges"),list) else []:
+                if isinstance(model,str):
+                    self.conflicts.add((model,path.stem))
+            for raw in document["catalog"]:
+                model = raw.get("model") if isinstance(raw,dict) else None
+                if not isinstance(model,str) or model not in seeds:
+                    continue
+                row = _restore_row(raw,seeds[model],earliest="0001-01-01")
+                if row and row["checked"]<=path.stem:
+                    key = model,row["checked"]
+                    if row["checked"]==path.stem or key not in self.days:
+                        self.days[key] = row
+        for row in current:
+            self.days[(row["model"],row["checked"])] = row
+        self.lookup = lru_cache(maxsize=8192)(self._lookup)
+
+    def _lookup(self,model,day):
+        latest = self.latest.get(model)
+        if latest is None:
+            return None
+        key = (model,day)
+        if key not in self.conflicts:
+            snapshot = self.days.get(key)
+            if snapshot:
+                return dict(snapshot,applicable=True,effectiveFrom=day,effectiveTo=day,
+                            evidenceUrl=snapshot["url"],priceSource="当日快照")
+            for row in self.rules:
+                if row["model"]==model and row["effectiveFrom"]<=day<=row["effectiveTo"]:
+                    return dict(row,applicable=True,evidenceUrl=row["url"],priceSource="历史公告")
+        return dict(latest,applicable=False,effectiveFrom=None,effectiveTo=None,
+                    evidenceUrl=latest["url"],priceSource="历史费率待核")
+
+    def signature_rows(self):
+        return [self.rules,[row for _,row in sorted(self.days.items())],sorted(self.conflicts)]
+
+
 def quote(event, catalog):
     model = event.get("model")
     row = next((r for r in catalog if r["model"] == model), None)
+    return quote_row(event, row)
+
+
+def quote_row(event, row):
     result = {"cost": None, "items": [], "company": row["company"] if row else "未知",
               "url": row["url"] if row else "", "checked": row["checked"] if row else ""}
 
@@ -202,6 +270,11 @@ def quote(event, catalog):
 
     if row is None:
         return pending("待计价：原始模型ID尚无已核实的官方费率")
+    for field in ("effectiveFrom","effectiveTo","termsUrl"):
+        if field in row:
+            result[field] = row[field]
+    if not row.get("applicable",True):
+        return pending("历史费率待核：没有覆盖使用日期的已核实费率")
     if event.get("complete") is not True or not {"input", "output"} <= event.keys():
         return pending("待计价：原始用量分项不完整")
     amounts = {k: event.get(k, 0) for k in LABELS}
@@ -224,16 +297,23 @@ def quote(event, catalog):
             return pending("待计价：合并记录超出长度门槛，无法判断各次请求的价格档位")
         rates = row["long"]
         band = " · 长上下文档"
+    if row.get("peak"):
+        period = historical_rates.flash_period(event.get("ts"))
+        if not period or event.get("single_request") is not True:
+            return pending("待计价：无法确认单次请求的峰谷时段")
+        rates = row["peak"] if period=="peak" else row
+        band = " · 峰时档" if period=="peak" else " · 谷时档"
+    result["band"] = band.strip(" ·") or "标准档"
     for key, count in amounts.items():
         if not count:
             continue
         rate = rates.get(key)
         if rate is None:
             return pending("待计价：缺少适用的" + LABELS[key] + "单价")
-        result["items"].append({"label": LABELS[key], "tokens": count,
+        result["items"].append({"key":key, "label": LABELS[key], "tokens": count,
                                 "rate": rate, "cost": count * rate / 1_000_000})
     result["cost"] = sum(item["cost"] for item in result["items"])
-    result["note"] = f"按{row['checked']}核价的标准API文本Token折算{band}，仅含记录中的Token分项"
+    result["note"] = "按使用日期匹配的标准API文本Token费率折算" + band
     return result
 
 
@@ -244,7 +324,7 @@ def _fetch(url):
         "Accept-Language": "en-US,en;q=0.8",
     }
     # The canonical page also serves Markdown through content negotiation.
-    for endpoint in (url + ".md", url):
+    for endpoint in ((url,) if url == URLS["DeepSeek"] else (url + ".md", url)):
         try:
             with urlopen(Request(endpoint, headers=headers), timeout=8) as response:
                 final = urlsplit(response.geturl())
@@ -254,7 +334,7 @@ def _fetch(url):
             if len(raw) > 2_000_000:
                 raise ValueError("价格页超出读取上限")
             text = raw.decode("utf-8")
-            if text.lstrip().startswith("<"):
+            if text.lstrip().startswith("<") and url != URLS["DeepSeek"]:
                 raise ValueError("官网未返回可验证的Markdown价目")
             return text
         except (OSError, ValueError, HTTPException):
@@ -353,7 +433,28 @@ def _google(text, row):
     return ranks[0], ranks[1] or None
 
 
-PARSERS = {"OpenAI": _openai, "Anthropic": _anthropic, "Google": _google}
+def _deepseek(text, row):
+    # Read only the official model table, validating both exact model column and time rule.
+    table = re.search(r"<table\b[^>]*>(.+?)</table>",text,re.S)
+    if not table or "01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays" not in text:
+        raise ValueError("DeepSeek计价时段变动")
+    rows = []
+    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>",table[1],re.S):
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>",tr,re.S)
+        rows.append([unescape(re.sub(r"<[^>]*>", "",cell)).strip() for cell in cells])
+    if rows[0] != ["MODEL","deepseek-flash(1)","deepseek-v4-pro"] or ["MODEL VERSION","DeepSeek-V4.1-Flash-1017","DeepSeek-V4-Pro-0813"] not in rows:
+        raise ValueError("DeepSeek版本或列顺序变动")
+    off,peak = {},{}
+    for label,key in [("1M INPUT TOKENS(CACHE HIT)","cached"),("1M INPUT TOKENS(CACHE MISS)","input"),("1M OUTPUT TOKENS","output")]:
+        pos, = [i for i,r in enumerate(rows) if label in r]
+        if rows[pos][-3]!="OFF-PEAK" or rows[pos+1][0]!="PEAK":
+            raise ValueError("DeepSeek峰谷表头变动")
+        off[key]=_dollars(rows[pos][-2])
+        peak[key]=_dollars(rows[pos+1][1])
+    return off,peak
+
+
+PARSERS = {"OpenAI": _openai, "Anthropic": _anthropic, "Google": _google, "DeepSeek": _deepseek}
 
 
 def _refresh_company(company, records, day):
@@ -370,7 +471,12 @@ def _refresh_company(company, records, day):
                 fields = set(OPEN_FIELDS if row["threshold"] else OPEN_FIELDS[:3])
             if not _valid_rates(short, fields) or (row["threshold"] and not _valid_rates(long, fields)):
                 continue
-            changed[row["model"]] = dict(row, **short, long=long, checked=day)
+            if company == "DeepSeek":
+                if not _valid_rates(long, fields) or short["cached"] is None or long["cached"] is None:
+                    continue
+                changed[row["model"]] = dict(row, **short, peak=long, checked=day)
+            else:
+                changed[row["model"]] = dict(row, **short, long=long, checked=day)
         except (ValueError, IndexError, KeyError):
             continue
     missing = len(records) - len(changed)
@@ -401,6 +507,16 @@ def refresh(data_dir):
                    "state": ("ok" if not messages else ("partial" if updates else "failed")), "message": message}
         result = {"status": outcome, "catalog": rows}
         if updates:
-            _atomic_json(directory / "price-history" / (day + ".json"), result)
+            archive = directory / "price-history" / (day + ".json")
+            archived = _read_json(archive,{})
+            carried = archived.get("sameDayChanges") if isinstance(archived,dict) else None
+            conflicts = {v for v in carried if isinstance(v,str)} if isinstance(carried,list) else set()
+            for row in previous:
+                replacement = updates.get(row["model"])
+                if row["checked"] == day and replacement and any(
+                    row.get(k) != replacement.get(k) for k in (*LABELS, "long", "peak")
+                ):
+                    conflicts.add(row["model"])
+            _atomic_json(archive, dict(result,sameDayChanges=sorted(conflicts)))
         _atomic_json(directory / "price-catalog.json", result)
         return outcome

@@ -181,7 +181,46 @@ class PriceTests(unittest.TestCase):
         with patch.object(pricing, "_fetch", side_effect=fetch), patch.dict(pricing.PARSERS, {"Anthropic":base, "Google":base}):
             result = pricing.refresh(self.directory)
         self.assertEqual(result["state"], "partial")
-        self.assertIn("11/25", result["message"])
+        self.assertIn("11/26", result["message"])
+
+    def test_dated_campaign_rates_and_unknown_intervals(self):
+        book = pricing.RateBook(self.directory,self.catalog)
+        def amount(day, **kwargs):
+            event = usage(model="gpt-5.6-sol",input=1_000_000,cached=0,output=0,**kwargs)
+            return pricing.quote_row(event,book.lookup(event["model"],day))["cost"]
+        self.assertEqual(amount("2026-08-17"),10)
+        self.assertEqual(amount("2026-08-24"),8)
+        self.assertIsNone(amount("2026-08-21"))
+        self.assertIsNone(amount("2026-11-23"))
+        self.assertIsNone(amount("2026-12-10"))
+        self.assertEqual(amount("2026-12-09"),10)
+
+    def test_carried_rate_only_counts_on_its_verified_day(self):
+        sample = next(row for row in self.catalog if row["model"]=="gpt-4o")
+        row=dict(sample,checked="2026-12-04",input=1.23)
+        pricing._atomic_json(self.directory/"price-history"/"2026-12-05.json",{"catalog":[row]})
+        book=pricing.RateBook(self.directory,self.catalog)
+        self.assertEqual(book.lookup(row["model"],"2026-12-04")["input"],1.23)
+        self.assertFalse(book.lookup(row["model"],"2026-12-05")["applicable"])
+
+    def test_conflicting_intraday_observations_are_pending(self):
+        sample=self.catalog[0]
+        pricing._atomic_json(self.directory/"price-history"/"2026-12-09.json",
+            {"catalog":[sample],"sameDayChanges":[sample["model"]]})
+        self.assertFalse(pricing.RateBook(self.directory,self.catalog).lookup(sample["model"],"2026-12-09")["applicable"])
+
+    def test_harness_peak_hours_cache_and_holidays(self):
+        book=pricing.RateBook(self.directory,self.catalog)
+        def charge(ts):
+            event=usage(model="deepseek-flash",ts=ts)
+            return pricing.quote_row(event,book.lookup("deepseek-flash",ts[:10]))
+        self.assertEqual(charge("2026-11-05T01:00:00Z")["band"],"峰时档")
+        self.assertEqual(charge("2026-11-05T03:59:59Z")["items"][1]["rate"],.006)
+        self.assertEqual(charge("2026-11-05T04:00:00Z")["items"][1]["rate"],.003)
+        self.assertEqual(charge("2026-10-02T06:00:00Z")["band"],"谷时档")
+        self.assertEqual(charge("2026-11-07T06:00:00Z")["band"],"谷时档")
+        self.assertIsNone(charge("2026-09-10T00:00:00Z")["cost"])
+        self.assertIsNone(charge("2026-11-05")["cost"])
 
     def test_vendor_long_row_requires_input_and_output(self):
         row = self.catalog[0]
