@@ -14,6 +14,7 @@ from pathlib import Path
 import adapters
 import extra_sources
 import pricing
+import migration
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 SOURCE_NAMES = ("Codex", "Claude Code", "Antigravity")
@@ -59,6 +60,8 @@ class Ledger:
         self.state = {"scanning": False, "message": "准备就绪", "updated": ""}
         self.price_busy = False
         self.catalog = pricing.catalog(self.directory)
+        self._summary_lock = threading.Lock()
+        self._summary = None
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -68,12 +71,20 @@ class Ledger:
                     company TEXT, cost REAL, payload TEXT NOT NULL,
                     PRIMARY KEY(source,uid));
                 CREATE INDEX IF NOT EXISTS ix_events_day ON events(day);
+                CREATE INDEX IF NOT EXISTS ix_usage_rollup ON events(day,source,model,company,tokens,cost);
                 CREATE TABLE IF NOT EXISTS files(
                     source TEXT, path TEXT, size INTEGER, mtime TEXT, error TEXT,
                     PRIMARY KEY(source,path));
                 CREATE TABLE IF NOT EXISTS notes(source TEXT PRIMARY KEY, nfiles INTEGER, note TEXT);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+                CREATE TABLE IF NOT EXISTS legacy_codex(uid TEXT PRIMARY KEY);
             """)
+            if not any(row["name"] == "present" for row in db.execute("PRAGMA table_info(files)")):
+                db.execute("ALTER TABLE files ADD COLUMN present INTEGER NOT NULL DEFAULT 1")
+            if not db.execute("SELECT 1 FROM meta WHERE k='format_101'").fetchone():
+                db.execute("INSERT OR IGNORE INTO legacy_codex SELECT uid FROM events WHERE source='Codex'")
+                db.execute("INSERT INTO meta VALUES('format_101','1')")
+            db.execute("INSERT OR IGNORE INTO meta VALUES('revision','0')")
             stamp = db.execute("SELECT v FROM meta WHERE k='updated'").fetchone()
             if stamp:
                 self.state["updated"] = stamp[0]
@@ -106,7 +117,7 @@ class Ledger:
         return quoted.get("company") or "未知", cost
 
     def _sync_rates(self, db):
-        signature = hashlib.sha256(json.dumps(self.catalog,sort_keys=True).encode()).hexdigest()
+        signature = "1.0.1:" + hashlib.sha256(json.dumps(self.catalog,sort_keys=True).encode()).hexdigest()
         prior = db.execute("SELECT v FROM meta WHERE k='price_signature'").fetchone()
         if prior and prior[0] == signature:
             return
@@ -114,6 +125,7 @@ class Ledger:
             company,cost = self._price(json.loads(row["payload"]))
             db.execute("UPDATE events SET company=?,cost=? WHERE rowid=?", (company,cost,row["rowid"]))
         db.execute("INSERT OR REPLACE INTO meta VALUES('price_signature',?)", (signature,))
+        db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
 
     def _import_file(self, source, path, stat, version):
         # The file marker commits together with its rows. An interrupted scan retries
@@ -121,13 +133,19 @@ class Ledger:
         with self.db() as db:
             parse = extra_sources.parse_file if source in ("Cursor","外部用量","VS Code Chat") else adapters.parse_file
             replaced_sessions = set()
+            legacy = source == "Codex" and db.execute("SELECT 1 FROM legacy_codex LIMIT 1").fetchone()
+            changes_before = db.total_changes
             for event in parse(source, path):
                 event_source = "外部用量 · " + event["tool"] if source == "外部用量" else source
                 event = dict(event, source=event_source)
                 key = event["key"]
                 tokens = int(event["total"])
+                if source == "外部用量" and key and tokens == 0:
+                    db.execute("DELETE FROM events WHERE source=? AND uid=?", (event_source,str(key)))
                 if not key or tokens <= 0:
                     continue
+                if legacy:
+                    db.execute("DELETE FROM legacy_codex WHERE uid=?", (str(key),))
                 day = usage_day(event["ts"])
                 model = event.get("model") or "未知模型"
                 event["model"] = model
@@ -146,12 +164,28 @@ class Ledger:
                     tokens=excluded.tokens,company=excluded.company,cost=excluded.cost,
                     payload=excluded.payload
                     WHERE excluded.payload != events.payload
-                    AND (excluded.source != 'Claude Code' OR excluded.tokens >= events.tokens)
-                    AND (excluded.cost IS NOT NULL OR events.cost IS NULL OR
-                         excluded.model=events.model)""",
+                    AND (excluded.source != 'Claude Code' OR excluded.tokens > events.tokens OR
+                         (excluded.tokens = events.tokens AND
+                          (COALESCE(json_extract(excluded.payload,'$.complete'),0),
+                           (json_extract(excluded.payload,'$.agent_id') IS NOT NULL)) >=
+                          (COALESCE(json_extract(events.payload,'$.complete'),0),
+                           (json_extract(events.payload,'$.agent_id') IS NOT NULL))))""",
                     (event_source,str(key),day,model,project,session,tokens,company,cost,
                      json.dumps(event,ensure_ascii=False,separators=(",",":"))))
-            db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
+            if legacy:
+                # A verified file can contain only an inherited replay. Its old
+                # rows must also be reconciled even if the new parser emits none.
+                try:
+                    for old_key in migration.old_codex_ids(path):
+                        if db.execute("DELETE FROM legacy_codex WHERE uid=?", (old_key,)).rowcount:
+                            db.execute("DELETE FROM events WHERE source='Codex' AND uid=?", (old_key,))
+                except adapters.UnsupportedFormat:
+                    # Anything beyond the old parser's readable prefix keeps its
+                    # legacy marker. New supported measurements can still commit.
+                    pass
+            if db.total_changes != changes_before:
+                db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
+            db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                        (source,str(path),stat.st_size,version,""))
 
     def request_scan(self):
@@ -171,6 +205,8 @@ class Ledger:
                 with self.db() as db:
                     previous = {(r["source"],r["path"]):(r["size"],r["mtime"],r["error"])
                                 for r in db.execute("SELECT * FROM files")}
+                    db.execute("UPDATE notes SET nfiles=0")
+                    db.execute("UPDATE files SET present=0")
                     for source, paths in roots.items():
                         paths = list(dict.fromkeys(map(Path, paths)))
                         note_fn = extra_sources.note if source in ("Cursor","外部用量","VS Code Chat") else getattr(adapters, "source_note", None)
@@ -178,9 +214,10 @@ class Ledger:
                         db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?)",
                                    (source,len(paths),str(note or "")))
                         for path in paths:
+                            db.execute("UPDATE files SET present=1 WHERE source=? AND path=?", (source,str(path)))
                             try:
                                 stat = path.stat()
-                                version = str(stat.st_mtime_ns)
+                                version = "1.0.1:" + str(stat.st_mtime_ns)
                                 related = getattr(adapters,"related_files",None)
                                 if source == "Antigravity" and related:
                                     for other in sorted(related(source,path)):
@@ -204,7 +241,7 @@ class Ledger:
                         if type(exc).__name__ not in ("NoMeasuredUsage","UnsupportedFormat"):
                             errors[source] += 1
                         with self.db() as db:
-                            db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)",
+                            db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                                        (source,str(path),stat.st_size,version,type(exc).__name__))
                 stamp = now()
                 with self.db() as db:
@@ -252,11 +289,38 @@ class Ledger:
             with self.lock:
                 self.price_busy = False
 
+    def _historical(self, db):
+        # All four reads share the caller's SQLite snapshot. Reuse it across
+        # dashboard polls while a scan has not committed any usage or price changes.
+        revision = db.execute("SELECT v FROM meta WHERE k='revision'").fetchone()[0]
+        with self._summary_lock:
+            if self._summary and self._summary[0] == revision:
+                return self._summary[1]
+            days, model_groups, sources = {}, {}, {}
+            for row in db.execute("""SELECT day,source,model,company,SUM(tokens) AS tokens,
+                    SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
+                    COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
+                    GROUP BY day,source,model,company ORDER BY day,source,model,company"""):
+                day,source,model,company = row["day"],row["source"],row["model"],row["company"]
+                days[day] = days.get(day,0) + row["tokens"]
+                group = model_groups.setdefault((source,model,company),empty_group(source=source,model=model,company=company))
+                for field in ("tokens","pricedTokens","cost","events"):
+                    group[field] += row[field]
+                summary = sources.setdefault(source,dict(source=source,first=day,last=day,events=0,tokens=0))
+                summary["last"] = day
+                summary["events"] += row["events"]
+                summary["tokens"] += row["tokens"]
+            history = [dict(date=d,tokens=t) for d,t in days.items()]
+            models = rank(model_groups.values())
+            self._summary = revision, (history,models,sources)
+            return self._summary[1]
+
     def data(self, day, days):
         day_value = dt.date.fromisoformat(day)
         start = day_value - dt.timedelta(days=days-1)
-        with self.db() as db:
+        with self.price_lock, self.db() as db:
             db.execute("BEGIN")
+            catalog = self.catalog
             totals = empty_group()
             models, projects, sessions = {}, {}, {}
             for row in db.execute("SELECT source,model,project,session,tokens,company,cost FROM events WHERE day=?",(day,)):
@@ -275,40 +339,37 @@ class Ledger:
             for i in range(days):
                 label = (start+dt.timedelta(days=i)).isoformat()
                 trend.append(daily.get(label,empty_group(date=label)))
-            history = [dict(r) for r in db.execute("SELECT day AS date,SUM(tokens) AS tokens FROM events GROUP BY day ORDER BY day")]
-            all_models = [dict(r) for r in db.execute("""SELECT model,company,source,SUM(tokens) AS tokens,
-                SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
-                COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
-                GROUP BY model,company,source ORDER BY tokens DESC,model,source""")]
-            counts = {r["source"]:dict(r) for r in db.execute("""SELECT source,COUNT(*) AS events,
-                SUM(tokens) AS tokens,MIN(day) AS first,MAX(day) AS last FROM events GROUP BY source""")}
+            history,all_models,counts = self._historical(db)
             notes = {r["source"]:r for r in db.execute("SELECT * FROM notes")}
-            failures = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE error NOT IN ('','NoMeasuredUsage','UnsupportedFormat') GROUP BY source").fetchall())
-            gaps = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE error IN ('NoMeasuredUsage','UnsupportedFormat') GROUP BY source").fetchall())
+            failures = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error NOT IN ('','NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))
+            gaps = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error IN ('NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))
+            legacy_count = db.execute("SELECT count(*) FROM legacy_codex").fetchone()[0]
             sources = []
             for source in dict.fromkeys([*SOURCE_NAMES,*notes,*counts]):
-                item = counts.get(source,dict(source=source,events=0,tokens=0,first=None,last=None))
+                item = dict(counts.get(source,dict(source=source,events=0,tokens=0,first=None,last=None)))
                 note = notes.get(source)
                 item.update(files=note["nfiles"] if note else 0,note=note["note"] if note else "等待读取")
                 if failures.get(source):
                     item["note"] += f" · {failures[source]}个文件上次读取失败"
                 if gaps.get(source):
                     item["note"] += f" · {gaps[source]}个文件缺少可读用量或格式未支持"
+                if source == "Codex" and legacy_count:
+                    item["note"] += f" · {legacy_count}条历史记录沿用旧账，尚未按原日志核对"
                 if source.startswith("外部用量 · "):
                     item["note"] = "通过CSV导入的用量"
                 sources.append(item)
         return dict(date=day,today=dt.datetime.now(ZONE).date().isoformat(),days=days,
                     totals=totals,trend=trend,models=rank(models.values()),allModels=all_models,projects=rank(projects.values()),
-                    sources=sources,prices=self.catalog,sessions=rank(sessions.values()),history=history,
+                    sources=sources,prices=catalog,sessions=rank(sessions.values()),history=history,
                     status=self.status(),priceStatus=self.price_status())
 
-    def receipt(self,day,model=None,source=None,period="day"):
+    def receipt(self,day,model=None,source=None,period="day",company=None):
         query = "SELECT * FROM events WHERE 1=1"
         args = []
         if period != "all":
             query += " AND day=?"
             args.append(day)
-        for field,value in [("model",model),("source",source)]:
+        for field,value in [("model",model),("source",source),("company",company)]:
             if value:
                 query += f" AND {field}=?"
                 args.append(value)

@@ -68,11 +68,16 @@ def source_note(source):
 def related_files(source, path):
     """Additional inputs affecting a primary file, for incremental scanning."""
     path = Path(path)
-    if source != "Antigravity" or path.suffix != ".db":
+    if source != "Antigravity":
         return []
-    logs = path.parents[1] / "brain" / path.stem / ".system_generated" / "logs"
-    candidates = (Path(str(path) + "-wal"), logs / "transcript_full.jsonl", logs / "transcript.jsonl")
-    return [candidate for candidate in candidates if candidate.is_file()]
+    if path.suffix == ".db":
+        logs = path.parents[1] / "brain" / path.stem / ".system_generated" / "logs"
+        candidates = [Path(str(path) + "-wal")]
+    else:
+        logs = path.parent
+        candidates = []
+    candidates.extend((logs / "transcript_full.jsonl", logs / "transcript.jsonl"))
+    return [candidate for candidate in candidates if candidate != path and candidate.is_file()]
 
 
 @contextlib.contextmanager
@@ -125,7 +130,7 @@ def _codex_ignored(prefix):
     if top[1] == b"event_msg":
         payload = _PAYLOAD_TYPE.search(prefix)
         return payload is not None and payload[1] != b"token_count"
-    return top[1] not in (b"session_meta", b"turn_context")
+    return top[1] not in (b"session_meta", b"turn_context", b"token_usage_record")
 
 
 def _records(path, is_codex=False):
@@ -177,21 +182,91 @@ def _row(ts, model, project, session, key, **counts):
                 session=session or "", key=key, **counts)
 
 
+def _snapshot_delta(current, previous):
+    """A lower total starts a new epoch. Individual field regressions are unknown."""
+    total = current.get("total_tokens")
+    prior_total = previous.get("total_tokens")
+    if _integer(total) and _integer(prior_total) and total < prior_total:
+        return dict(current)
+    return {
+        k: v - previous.get(k, 0)
+        for k, v in current.items()
+        if _integer(v) and _integer(previous.get(k, 0)) and v >= previous.get(k, 0)
+    }
+
+
+def _codex_event(raw, ts, model, project, owner, key, single, detail):
+    input_all = raw.get("input_tokens")
+    output = raw.get("output_tokens")
+    cached = raw.get("cached_input_tokens", raw.get("cache_read_input_tokens", 0))
+    write = raw.get("cache_write_input_tokens", raw.get("cache_creation_input_tokens", 0))
+    supplied_total = raw.get("total_tokens")
+    parts_ok = all(_integer(v) for v in (input_all, output, cached, write))
+    if supplied_total is not None and not _integer(supplied_total):
+        raise UnsupportedFormat("Codex总量字段格式未知")
+    total = supplied_total if supplied_total is not None else (
+        input_all + output if parts_ok else None)
+    if total is None:
+        raise UnsupportedFormat("Codex缺少可核验的Token总量")
+    if total == 0:
+        return None
+    complete = parts_ok and cached + write <= input_all and total == input_all + output
+    return _row(ts, model, project, owner, key,
+                input=input_all-cached-write if complete else None, cached=cached, output=output,
+                unknown_write=write, write5=0, write1h=0, total=total, complete=complete,
+                single_request=single, detail=detail)
+
+
+def _usage_signature(usage):
+    return (usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"),
+            usage.get("cached_input_tokens",usage.get("cache_read_input_tokens",0)),
+            usage.get("cache_write_input_tokens",usage.get("cache_creation_input_tokens",0)),
+            usage.get("reasoning_output_tokens",0))
+
+
+def _subtract_native(delta, native):
+    # Only subtract native calls from an aggregate when every reported count
+    # supports that subtraction. A partial file or reset can otherwise go negative.
+    result = dict(delta)
+    for usage in native:
+        for k in result:
+            if not _integer(result[k]) or not _integer(usage.get(k,0)):
+                return None
+            result[k] -= usage.get(k,0)
+            if result[k] < 0:
+                return None
+    return result
+
+
 def _codex(path):
     previous = {}
     session = path.name.split(".jsonl")[0]
     model = project = turn = ""
     fork_parent = fork_time = ""
     detail = "Codex"
+    initialized = False
+    replay_end = 0
+    in_parent_replay = False
+    emitted_native = set()
+    pending = []
+    # A report can precede the matching provider record. Retain only counts
+    # and attribution fields, never response content, for that reverse order.
+    legacy = []
+    native_signatures = {}
     for record in _records(path, is_codex=True):
         p = record.get("payload")
         if not isinstance(p, dict):
             continue
         kind = record.get("type")
         if kind == "session_meta":
+            if initialized and (p.get("id") or p.get("session_id")) != session:
+                in_parent_replay = bool(fork_parent and (p.get("id") or p.get("session_id")) == fork_parent)
+                continue  # a fork can embed a verbatim copy of its parent's header
+            initialized = True
             session = p.get("id") or p.get("session_id") or session
             fork_parent = p.get("forked_from_id") or ""
             fork_time = _stamp(p["timestamp"]) if fork_parent and p.get("timestamp") else ""
+            replay_end = p.get("subagent_history_start_ordinal") or 0
             project = p.get("cwd") or project
             model = p.get("model") or model
             originator = str(p.get("originator") or "").lower()
@@ -202,10 +277,41 @@ def _codex(path):
             elif p.get("source") == "vscode":
                 detail = "Codex IDE"
             continue
+        ordinal = record.get("ordinal")
+        if in_parent_replay:
+            if kind == "token_usage_record" and p.get("thread_id") == session:
+                in_parent_replay = False
+            elif _integer(ordinal) and _integer(replay_end) and ordinal < replay_end:
+                continue
+            else:
+                in_parent_replay = False
         if kind == "turn_context":
             model = p.get("model") or model
             project = p.get("cwd") or project
             turn = p.get("turn_id") or ""
+            continue
+        if kind == "token_usage_record":
+            usage = p.get("usage")
+            if not isinstance(usage,dict) or not usage:
+                continue
+            owner = p.get("thread_id") or session
+            if fork_parent and owner != session:
+                continue  # copied metadata can have a rewritten timestamp
+            measured_turn = p.get("turn_id") or turn
+            ts = record.get("timestamp")
+            response = p.get("response_id")
+            key = (_key("codex-response",response) if response else
+                   _key("codex-measured",owner,measured_turn,_stamp(ts),sorted(usage.items())))
+            if key in emitted_native:
+                continue
+            row = _codex_event(usage,ts,p.get("model") or model,project,owner,key,True,detail)
+            if row is not None:
+                emitted_native.add(key)
+                scope = (owner, measured_turn)
+                signature = (scope,_usage_signature(usage))
+                native_signatures.setdefault(signature,set()).add(key)
+                pending.append((key,scope,usage,p.get("thread_token_usage")))
+                yield row
             continue
         if kind != "event_msg" or p.get("type") != "token_count":
             continue
@@ -215,41 +321,79 @@ def _codex(path):
         raw = info.get("last_token_usage")
         single = isinstance(raw, dict) and bool(raw)
         cumulative = info.get("total_token_usage")
-        if isinstance(cumulative, dict) and cumulative:
+        if not isinstance(cumulative,dict):
+            cumulative = {}
+        delta = {}
+        if cumulative:
             if cumulative == previous:
                 continue
+            first_snapshot = not previous
+            total_decreased = (
+                _integer(previous.get("total_tokens")) and _integer(cumulative.get("total_tokens"))
+                and cumulative["total_tokens"] < previous["total_tokens"]
+            )
+            inconsistent = not total_decreased and any(
+                _integer(v) and _integer(previous.get(k)) and v < previous[k]
+                for k, v in cumulative.items()
+            )
+            delta = _snapshot_delta(cumulative,previous)
             if not single:
-                # First snapshot is the session-to-date, not necessarily one call.
-                raw = {k: max(v - previous.get(k, 0), 0) for k, v in cumulative.items()
-                       if _integer(v) and _integer(previous.get(k, 0))}
+                raw = delta
             previous = cumulative
-        if not isinstance(raw, dict):
+        if not isinstance(raw,dict) or not raw:
             continue
-        input_all = raw.get("input_tokens")
-        output = raw.get("output_tokens")
-        cached = raw.get("cached_input_tokens", raw.get("cache_read_input_tokens", 0))
-        write = raw.get("cache_write_input_tokens", raw.get("cache_creation_input_tokens", 0))
-        supplied_total = raw.get("total_tokens")
-        parts_ok = all(_integer(v) for v in (input_all, output, cached, write))
-        if supplied_total is not None and not _integer(supplied_total):
-            raise UnsupportedFormat("Codex总量字段格式未知")
-        total = supplied_total if supplied_total is not None else (
-            input_all + output if parts_ok else None)
-        if total is None:
-            raise UnsupportedFormat("Codex缺少可核验的Token总量")
-        if total == 0:
-            continue
-        complete = parts_ok and cached + write <= input_all and total == input_all + output
-        # The timestamp, turn and usage snapshot survive copying or forking a
-        # rollout. Use a session fallback only for older logs without turn IDs.
         ts = record.get("timestamp")
         utc = _stamp(ts)
         owner = fork_parent if fork_parent and fork_time and utc < fork_time else session
+        scope = (owner, turn)
+        recent, pending = pending, []
+        if recent:
+            # If this last-call record matches a native response, consume just
+            # that response. Other native responses in the interval still stand.
+            matches = [item for item in recent if
+                       _usage_signature(item[2]) == _usage_signature(raw) or
+                       (raw.get("total_tokens") is not None and
+                        all(item[2].get(k) == value for k,value in raw.items())) or
+                       (cumulative and item[3] == cumulative)]
+            if matches:
+                key, used_scope, used, _ = matches[-1]
+                native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                continue
+            if delta and single:
+                remaining = _subtract_native(delta, [item[2] for item in recent])
+                if remaining is not None and remaining.get("total_tokens") == 0:
+                    # The total interval is fully explained by the native calls.
+                    # A disagreeing last-call summary cannot be an additional charge.
+                    for key, used_scope, used, _ in recent:
+                        native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                    continue
+            # In mixed-format files some calls only have a legacy record. A
+            # cumulative interval proves the residual even when native and
+            # legacy records appear next to each other.
+            if not single and delta:
+                if first_snapshot:
+                    # A sliced rollout may begin with an already large cumulative
+                    # total. Its earlier calls have neither dates nor ownership here.
+                    continue
+                residual = _subtract_native(delta,[item[2] for item in recent])
+                if residual is None:
+                    continue
+                raw = residual
+                for key, used_scope, used, _ in recent:
+                    native_signatures[(used_scope,_usage_signature(used))].discard(key)
         key = _key("codex", turn or owner, utc, sorted((cumulative or raw).items()))
-        yield _row(ts, info.get("model") or p.get("model") or model, project, owner, key,
-                   input=input_all-cached-write if complete else None, cached=cached, output=output,
-                   unknown_write=write, write5=0, write1h=0, total=total, complete=complete,
-                   single_request=single, detail=detail)
+        row = _codex_event(raw,ts,info.get("model") or p.get("model") or model,project,owner,
+                           key,single,detail)
+        if row is not None:
+            if not single and inconsistent:
+                row["complete"] = False
+            legacy.append((row,(scope,_usage_signature(raw))))
+    for row, signature in legacy:
+        matching = native_signatures.get(signature)
+        if matching:
+            matching.pop()
+        else:
+            yield row
 
 
 def _claude(path):
@@ -264,25 +408,43 @@ def _claude(path):
         input_count = usage.get("input_tokens")
         output = usage.get("output_tokens")
         cached = usage.get("cache_read_input_tokens", 0)
-        split = usage.get("cache_creation") or {}
+        split = usage.get("cache_creation")
+        malformed_split = split is not None and not isinstance(split, dict)
+        if split is None or malformed_split:
+            split = {}
         write5 = split.get("ephemeral_5m_input_tokens", 0)
         write1h = split.get("ephemeral_1h_input_tokens", 0)
-        if not all(_integer(v) for v in (input_count, output, cached, write5, write1h)):
-            raise UnsupportedFormat("Claude用量字段不完整")
-        written = usage.get("cache_creation_input_tokens", write5 + write1h)
-        if not _integer(written):
-            raise UnsupportedFormat("Claude缓存写入格式未知")
-        total = input_count + output + cached + written
+        known_ttl = sum(v for v in (write5,write1h) if _integer(v))
+        written = usage.get("cache_creation_input_tokens", known_ttl)
+        known_written = max(written, known_ttl) if _integer(written) else known_ttl
+        known = known_written + sum(v for v in (input_count,output,cached) if _integer(v))
+        complete = (not malformed_split and _integer(written) and written >= known_ttl
+                    and all(_integer(v) for v in (input_count,output,cached,write5,write1h)))
+        reported = usage.get("total_tokens")
+        total = reported if _integer(reported) and reported >= known else known
+        if reported is not None:
+            complete = complete and reported == known
         if not total:
             continue
-        session = r.get("sessionId") or path.stem
+        parent = r.get("sessionId") or path.stem
+        agent = r.get("agentId") if r.get("isSidechain") else None
+        session = f"{parent}/agent-{agent}" if agent else parent
         ident = msg.get("id") or r.get("requestId") or r.get("uuid")
-        key = _key("claude", ident) if ident else _key("claude", session, r.get("timestamp"), usage)
+        key = _key("claude", ident) if ident else _key("claude", parent, r.get("timestamp"), usage)
         event = _row(r.get("timestamp"), msg.get("model"), r.get("cwd"), session, key,
-                     input=input_count, cached=cached, write5=write5, write1h=write1h,
-                     unknown_write=max(0,written-write5-write1h), output=output, total=total,
-                     complete=written >= write5 + write1h, single_request=True, detail="Claude Code")
-        if key not in best or total >= best[key]["total"]:
+                     input=input_count if _integer(input_count) else None,
+                     cached=cached if _integer(cached) else None,
+                     write5=write5 if _integer(write5) else None,
+                     write1h=write1h if _integer(write1h) else None,
+                     unknown_write=max(0,known_written-known_ttl),
+                     output=output if _integer(output) else None, total=total,
+                     complete=complete, single_request=True, detail="Claude Code")
+        if not complete and not (_integer(reported) and reported >= known):
+            event["total_is_lower_bound"] = True
+        if agent:
+            event.update(agent_id=agent, parent_session=parent)
+        old = best.get(key)
+        if old is None or (total, complete) >= (old["total"],old["complete"]):
             best[key] = event
     yield from best.values()
 
@@ -357,7 +519,9 @@ def _antigravity_db(path):
             total = inputs + cached + written + output
             if not total:
                 continue
-            if 9 in usage and 10 in usage and usage[9] + usage[10] != output:
+            if 9 in usage and 10 in usage and (
+                not (_integer(usage[9]) and _integer(usage[10])) or usage[9] + usage[10] != output
+            ):
                 raise UnsupportedFormat("Antigravity输出用量分项不一致")
             stamp = _wire(_wire(chat.get(9)).get(4))
             seconds = stamp.get(1)
@@ -370,7 +534,7 @@ def _antigravity_db(path):
             emitted = True
             yield _row(ts,model,"",path.stem,key,input=inputs,cached=cached,output=output,
                        write5=0,write1h=0,unknown_write=written,total=total,
-                       complete=True,single_request=True,detail=detail)
+                       complete=True,single_request=True,detail=detail,has_response_id=bool(rid))
     if not emitted:
         raise NoMeasuredUsage("会话数据库没有带用量的模型生成记录")
 
@@ -379,8 +543,10 @@ def _antigravity_transcript(path):
     session = path.parents[2].name
     detail = "Antigravity CLI" if "antigravity-cli" in path.parts else "Antigravity App"
     emitted = False
-    for r in _records(path):
-        if not any(k in r for k in ("input_tokens","output_tokens","cache_read_tokens")):
+    for line, r in enumerate(_records(path)):
+        if r.get("type") != "PLANNER_RESPONSE" or not any(
+            k in r for k in ("input_tokens","output_tokens","cache_read_tokens","cache_write_tokens")
+        ):
             continue
         counts = [r.get(k,0) for k in ("input_tokens","cache_read_tokens","output_tokens","cache_write_tokens")]
         if not all(_integer(v) for v in counts):
@@ -389,38 +555,51 @@ def _antigravity_transcript(path):
         if not total:
             continue
         stamp = r.get("created_at")
-        key = _key("ag-step",session,r.get("step_index"),stamp)
+        step = r.get("step_index")
+        key = (_key("ag-step",session,step) if _integer(step)
+               else _key("ag-line",session,line,_stamp(stamp)))
         if r.get("response_id"):
             key = _key("ag-response",r["response_id"])
         emitted = True
-        yield _row(stamp,r.get("model"),"",session,key,input=counts[0],cached=counts[1],
+        yield _row(stamp,r.get("model_id") or r.get("model"),"",session,key,input=counts[0],cached=counts[1],
                    output=counts[2],unknown_write=counts[3],write5=0,write1h=0,total=total,
                    complete="input_tokens" in r and "output_tokens" in r,
-                   single_request=True,detail=detail)
+                   single_request=True,detail=detail,has_response_id=bool(r.get("response_id")))
     if not emitted:
         raise NoMeasuredUsage("会话日志未提供逐次生成Token")
 
 
 def _antigravity(path):
-    if path.suffix != ".db":
-        yield from _antigravity_transcript(path)
-        return
-    # One source per session. Do not combine partial DB rows with a potentially
-    # overlapping transcript. Buffer only numeric records, not database blobs.
-    try:
-        events = list(_antigravity_db(path))
-    except (NoMeasuredUsage, UnsupportedFormat, sqlite3.Error) as database_error:
-        for candidate in related_files("Antigravity", path):
-            if candidate.suffix != ".jsonl":
-                continue
-            try:
-                events = list(_antigravity_transcript(candidate))
+    candidates = [path] + [p for p in related_files("Antigravity",path) if p.suffix == ".jsonl"]
+    rows = {}
+    error = None
+    for candidate in candidates:
+        parser = _antigravity_db if candidate.suffix == ".db" else _antigravity_transcript
+        try:
+            group = list(parser(candidate))
+        except (NoMeasuredUsage, UnsupportedFormat, sqlite3.Error) as exc:
+            if isinstance(exc,sqlite3.Error) and getattr(exc,"sqlite_errorcode",None) in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED
+            ):
+                raise
+            if error is None or isinstance(error,NoMeasuredUsage):
+                error = exc
+            continue
+        # A second representation may add rows only where response IDs prove
+        # they are distinct. Never sum two stores simply because both exist.
+        if rows:
+            if not all(row["has_response_id"] for row in rows.values()):
                 break
-            except NoMeasuredUsage:
-                continue
-        else:
-            raise database_error
-    yield from events
+            group = [r for r in group if r["has_response_id"] and r["key"] not in rows]
+        for row in group:
+            previous = rows.get(row["key"])
+            if previous is None or (row["complete"], row["total"]) > (
+                previous["complete"], previous["total"]
+            ):
+                rows[row["key"]] = row
+    if not rows and error:
+        raise error
+    yield from rows.values()
 
 
 def parse_file(source, path):

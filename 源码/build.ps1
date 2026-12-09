@@ -1,8 +1,9 @@
-param([string]$Python = "python")
+param([string]$Python = "python", [string]$CacheDir)
 $ErrorActionPreference = "Stop"
 $sourceDir = $PSScriptRoot
 $releaseDir = Split-Path -Parent $sourceDir
-$cache = Join-Path $releaseDir '构建缓存'
+$cache = if ($CacheDir) { [IO.Path]::GetFullPath($CacheDir) } else { Join-Path $releaseDir '构建缓存' }
+$env:PYINSTALLER_CONFIG_DIR = Join-Path $cache 'pyinstaller-config'
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
 Push-Location $sourceDir
 try {

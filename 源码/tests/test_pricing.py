@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 
@@ -103,6 +104,14 @@ class PriceTests(unittest.TestCase):
 """
         row = next(r for r in self.catalog if r["model"] == "gemini-3-flash-preview")
         self.assertEqual(pricing._google(doc, row), ({"input": .50, "output": 3, "cached": .05}, None))
+        swapped = doc.replace("* Free Tier\n  * Paid Tier, per 1M tokens in USD",
+                              "* Paid Tier, per 1M tokens in USD\n  * Free Tier")
+        with self.assertRaises(ValueError):
+            pricing._google(swapped, row)
+        incomplete = doc.replace("  * Output price (including thinking tokens)",
+                                 '{% /tab %}\n{% tab title="Batch" %}\n  * Output price (including thinking tokens)')
+        with self.assertRaises(ValueError):
+            pricing._google(incomplete, row)
 
     def test_refresh_failure_preserves_checked_and_previous_rate(self):
         before = pricing.catalog(self.directory)
@@ -126,6 +135,63 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(pricing.catalog(self.directory)[0]["input"], 7)
         self.assertEqual(len(list((self.directory/"price-history").glob("*.json"))), 1)
         self.assertEqual(pricing.status(self.directory), result)
+
+    def test_unpriced_record_cannot_contribute_a_partial_receipt(self):
+        result = self.estimate(model="gpt-5.5", write30=7)
+        self.assertIsNone(result["cost"])
+        self.assertEqual(result["items"], [])
+
+    def test_missing_and_unknown_counters_do_not_become_zero(self):
+        missing = usage(input=0)
+        missing.pop("input")
+        for record in (missing, dict(usage(), unknown_write=None)):
+            self.assertIsNone(pricing.quote(record, self.catalog)["cost"])
+
+    def test_corrupt_row_falls_back_to_its_own_last_good_snapshot(self):
+        data = {"catalog": self.catalog}
+        row = self.catalog[0]
+        row["input"] = 7.25
+        pricing._atomic_json(self.directory/"price-history"/"2026-12-09.json", data)
+        row["long"]["output"] = -1
+        pricing._atomic_json(self.directory/"price-catalog.json", data)
+        restored = pricing.catalog(self.directory)
+        self.assertEqual(restored[0]["input"], 7.25)
+        self.assertEqual(restored[0]["long"]["output"], 60)
+        self.assertEqual(pricing.status(self.directory)["state"], "partial")
+
+    def test_invalid_catalog_metadata_cannot_break_startup_or_change_the_price_source(self):
+        for model, checked in (([], "2026-12-09"), ("gpt-6.2-sol", None)):
+            cache = {"catalog": [{"model": model, "checked": checked, "company": "OpenAI"}], "status": []}
+            pricing._atomic_json(self.directory/"price-catalog.json", cache)
+            self.assertEqual(pricing.catalog(self.directory), self.catalog)
+            self.assertIsInstance(pricing.status(self.directory), dict)
+        row = dict(self.catalog[0], url="https://example.invalid", title="wrong")
+        pricing._atomic_json(self.directory/"price-catalog.json", {"catalog": [row]})
+        self.assertEqual(pricing.catalog(self.directory)[0]["url"], pricing.URLS["OpenAI"])
+        self.assertEqual(pricing.catalog(self.directory)[0]["title"], self.catalog[0]["title"])
+
+    def test_failed_download_does_not_discard_two_successful_vendors(self):
+        def fetch(url):
+            if url == pricing.URLS["OpenAI"]:
+                raise IncompleteRead(b"")
+            return "fixture"
+        def base(doc, row):
+            keys = pricing.CLAUDE_FIELDS if row["company"] == "Anthropic" else pricing.GOOGLE_FIELDS
+            return {k: row[k] for k in keys}, row["long"]
+        with patch.object(pricing, "_fetch", side_effect=fetch), patch.dict(pricing.PARSERS, {"Anthropic":base, "Google":base}):
+            result = pricing.refresh(self.directory)
+        self.assertEqual(result["state"], "partial")
+        self.assertIn("11/25", result["message"])
+
+    def test_vendor_long_row_requires_input_and_output(self):
+        row = self.catalog[0]
+        short = {k: row[k] for k in pricing.OPEN_FIELDS}
+        with patch.object(pricing, "_fetch", return_value="fixture"), patch.dict(pricing.PARSERS, {
+            "OpenAI": lambda doc, record: (short, dict(row["long"], output=None))
+        }):
+            updates, note = pricing._refresh_company("OpenAI", [row], pricing.SNAPSHOT)
+        self.assertEqual(updates, {})
+        self.assertIn("未确认", note)
 
 
 if __name__ == "__main__":

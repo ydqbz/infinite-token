@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
+from sys import float_info
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -106,23 +109,86 @@ def _atomic_json(file, value):
         Path(name).unlink(missing_ok=True)
 
 
+def _valid_rates(rates, fields):
+    if not isinstance(rates, dict) or not fields <= rates.keys():
+        return False
+    for key in fields:
+        number = rates[key]
+        if number is None and key not in ("input", "output"):
+            continue
+        if type(number) not in (int, float) or not 0 <= number <= float_info.max:
+            return False
+    return True
+
+
+def _restore_row(row, seed):
+    # Model identity, official URL, billing windows and units belong to this
+    # version's schema. Only a complete, valid set of rates can replace them.
+    date = row.get("checked")
+    try:
+        checked = dt.date.fromisoformat(date)
+    except (TypeError, ValueError):
+        return None
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    if (date != checked.isoformat() or date < SNAPSHOT or checked > today or row.get("company") != seed["company"]
+            or row.get("threshold") != seed["threshold"]):
+        return None
+    fields = set({"OpenAI": OPEN_FIELDS, "Anthropic": CLAUDE_FIELDS, "Google": GOOGLE_FIELDS}[seed["company"]])
+    if not _valid_rates(row, fields):
+        return None
+    long = row.get("long")
+    if seed["threshold"] is not None:
+        if not _valid_rates(long, fields):
+            return None
+        long = {key: long[key] for key in fields}
+    elif long is not None:
+        return None
+    return dict(seed, **{key: row[key] for key in fields}, checked=date, long=long)
+
+
+def _load(data_dir):
+    root = Path(data_dir)
+    cache = root / "price-catalog.json"
+    state = _read_json(cache, {})
+    seeds = {r["model"]: r for r in _seed()}
+    verified = {}
+
+    def restore(document):
+        rows = document.get("catalog") if isinstance(document, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                model = row.get("model") if isinstance(row, dict) else None
+                if isinstance(model, str) and model in seeds and model not in verified:
+                    valid = _restore_row(row, seeds[model])
+                    if valid is not None:
+                        verified[model] = valid
+
+    restore(state)
+    default = {"checked": SNAPSHOT, "attempted": None, "state": "bundled",
+               "message": f"内置官方价目 · 核价日{SNAPSHOT}"}
+    info = state.get("status") if isinstance(state, dict) else None
+    if (len(verified) != len(seeds) or not isinstance(info, dict)
+            or info.get("state") not in ("ok", "partial", "failed")
+            or not isinstance(info.get("message"), str)
+            or not isinstance(info.get("attempted"), str)):
+        archives = sorted((root / "price-history").glob("????-??-??.json"), reverse=True)
+        for archive in archives:
+            if len(verified) == len(seeds):
+                break
+            restore(_read_json(archive, {}))
+        info = default
+        if cache.exists() or archives:
+            info = dict(default, state="partial", message="价目缓存不完整，已使用最近可验证的快照")
+    seeds.update(verified)
+    return list(seeds.values()), dict(info, checked=min(row["checked"] for row in seeds.values()))
+
+
 def catalog(data_dir):
-    state = _read_json(Path(data_dir) / "price-catalog.json", {})
-    stored = state.get("catalog", []) if isinstance(state, dict) else []
-    known = {r["model"]: r for r in _seed()}
-    for row in stored if isinstance(stored, list) else []:
-        if isinstance(row, dict) and row.get("model") in known:
-            old = known[row["model"]]
-            if row.get("company") == old["company"] and row.get("checked", "") >= old["checked"]:
-                known[row["model"]] = row
-    return list(known.values())
+    return _load(data_dir)[0]
 
 
 def status(data_dir):
-    state = _read_json(Path(data_dir) / "price-catalog.json", {})
-    default = {"checked": SNAPSHOT, "attempted": None, "state": "bundled",
-               "message": f"内置官方价目 · 核价日{SNAPSHOT}"}
-    return state.get("status", default) if isinstance(state, dict) else default
+    return _load(data_dir)[1]
 
 
 def quote(event, catalog):
@@ -132,18 +198,21 @@ def quote(event, catalog):
               "url": row["url"] if row else "", "checked": row["checked"] if row else ""}
 
     def pending(reason):
-        return dict(result, note=reason)
+        return dict(result, items=[], note=reason)
 
     if row is None:
         return pending("待计价：原始模型ID尚无已核实的官方费率")
-    if event.get("complete") is not True:
+    if event.get("complete") is not True or not {"input", "output"} <= event.keys():
         return pending("待计价：原始用量分项不完整")
     amounts = {k: event.get(k, 0) for k in LABELS}
     total = event.get("total")
     if (type(total) is not int or total < 0 or
             any(type(v) is not int or v < 0 for v in amounts.values())):
         return pending("待计价：计数无效")
-    if event.get("unknown_write", 0):
+    unknown_write = event.get("unknown_write", 0)
+    if type(unknown_write) is not int or unknown_write < 0:
+        return pending("待计价：缓存写入数量无效")
+    if unknown_write:
         return pending("待计价：写入缓存的保留时长未知")
     if sum(amounts.values()) != total:
         return pending("待计价：分项与总Token数不一致")
@@ -188,7 +257,7 @@ def _fetch(url):
             if text.lstrip().startswith("<"):
                 raise ValueError("官网未返回可验证的Markdown价目")
             return text
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
             if endpoint == url:
                 raise
 
@@ -200,7 +269,10 @@ def _dollars(cell):
     match = re.fullmatch(r"\$(\d+(?:\.\d+)?)(?: / MTok)?", clean)
     if not match:
         raise ValueError("价格格式变动")
-    return float(match.group(1))
+    price = float(match.group(1))
+    if not math.isfinite(price):
+        raise ValueError("单价超出范围")
+    return price
 
 
 def _table(text, heading, expected_header):
@@ -253,8 +325,11 @@ def _google(text, row):
     if not matching:
         raise ValueError("找不到模型段落")
     section = re.split(r"(?m)^## ", text[matching.end():], maxsplit=1)[0]
-    table = section.split('{% tab title="Standard" %}', 1)[1].split("{% /table %}", 1)[0]
-    if "Paid Tier, per 1M tokens in USD" not in table:
+    standard = section.split('{% tab title="Standard" %}', 1)[1]
+    standard = re.split(r"{% (?:/tab %}|tab title=)", standard, maxsplit=1)[0]
+    table, end, _ = standard.partition("{% /table %}")
+    header = r"\* Feature\s+\* Free Tier\s+\* Paid Tier, per 1M tokens in USD\s+---"
+    if not end or not re.search(header, table):
         raise ValueError("官网计费单位变动")
     ranks = {}, {}
     groups = re.split(r"(?m)^ *---\s*$", table)
@@ -284,13 +359,16 @@ PARSERS = {"OpenAI": _openai, "Anthropic": _anthropic, "Google": _google}
 def _refresh_company(company, records, day):
     try:
         document = _fetch(URLS[company])
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         return {}, f"{company}无法读取官网（{type(exc).__name__}）"
     changed = {}
     for row in records:
         try:
             short, long = PARSERS[company](document, row)
-            if short.get("input") is None or short.get("output") is None:
+            fields = set(CLAUDE_FIELDS if company == "Anthropic" else GOOGLE_FIELDS)
+            if company == "OpenAI":
+                fields = set(OPEN_FIELDS if row["threshold"] else OPEN_FIELDS[:3])
+            if not _valid_rates(short, fields) or (row["threshold"] and not _valid_rates(long, fields)):
                 continue
             changed[row["model"]] = dict(row, **short, long=long, checked=day)
         except (ValueError, IndexError, KeyError):

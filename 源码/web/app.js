@@ -5,7 +5,7 @@ const views = [
   ["activity","使用足迹",0xE823],["sources","数据来源",0xEDA2],["prices","价格表",0xE8EC]
 ];
 const titles = Object.fromEntries(views.map(([key,label]) => [key,label]));
-const state = {view:"overview",date:"",windowEnd:"",days:7,metric:"tokens",period:"all",company:"",source:"",model:"",data:null,trend:[],version:0,receiptVersion:0};
+const state = {view:"overview",followToday:true,date:"",windowEnd:"",days:7,metric:"tokens",period:"all",company:"",source:"",model:"",data:null,trend:[],version:0,receiptVersion:0};
 const number = new Intl.NumberFormat("zh-CN",{maximumFractionDigits:0});
 const money = new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",minimumFractionDigits:2,maximumFractionDigits:2});
 const esc = value => String(value ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
@@ -14,7 +14,13 @@ const fmt = value => number.format(Number(value)||0);
 const usd = value => (value>0 && value<.01) ? "<$0.01" : money.format(Number(value)||0);
 const covered = r => Number(r?.pricedTokens)>0;
 const amount = r => covered(r) ? usd(r.cost) : "待计价";
-const coverage = r => r.tokens>0 && r.pricedTokens<r.tokens ? `已匹配${fmt(r.pricedTokens)}/${fmt(r.tokens)}Token` : "";
+function coverage(r){
+  if(!(r.tokens>0&&r.pricedTokens<r.tokens))return "";
+  const pct=r.pricedTokens/r.tokens*100;
+  const display=pct>0&&pct<.1?"<0.1":pct>99.9?">99.9":String(+pct.toFixed(1));
+  return `计价覆盖${display}%（${fmt(r.pricedTokens)}/${fmt(r.tokens)}Token）`;
+}
+const partial = r => covered(r)&&r.pricedTokens<r.tokens;
 const btn = (label,attrs,cls="link-btn") => `<button class="${cls}" ${attrs}>${esc(label)}</button>`;
 function localDate() {
   const parts = new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
@@ -42,7 +48,13 @@ async function get(url,options){
   return res.json();
 }
 function nav(){
-  $("navigation").innerHTML=views.map(([key,label,icon],i)=>(i===4?'<hr class="nav-rule">':"")+`<button class="nav-item" data-view="${key}" title="${label}" ${state.view===key?'aria-current="page"':""}><span class="icon" aria-hidden="true">${String.fromCodePoint(icon)}</span>${label}</button>`).join("");
+  if(!$("navigation").childElementCount){
+    $("navigation").innerHTML=views.map(([key,label,icon],i)=>(i===4?'<hr class="nav-rule">':"")+`<button class="nav-item" data-view="${key}" title="${label}"><span class="icon" aria-hidden="true">${String.fromCodePoint(icon)}</span>${label}</button>`).join("");
+  }
+  for(const button of $("navigation").querySelectorAll("button")){
+    if(button.dataset.view===state.view)button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+  }
   $("title").textContent=titles[state.view];
 }
 function selectView(view){
@@ -52,15 +64,28 @@ function selectView(view){
   render();
 }
 let timer;
+let lastMarkup="";
+let opener="";
 async function load(){
   clearTimeout(timer);
   const version=++state.version;
-  const args=new URLSearchParams({date:state.date,days:String(state.days)});
+  const args=new URLSearchParams({days:String(state.days)});
+  if(!state.followToday)args.set("date",state.date);
+  if(state.data&&state.data.date!==state.date){
+    $("content").inert=true;
+    $("content").setAttribute("aria-busy","true");
+    $("connection").textContent="正在切换日期";
+  }
   try{
     const d=await get(`/api/data?${args}`);
     if(version!==state.version)return;
     state.data=d;
-    if(state.windowEnd===state.date||!state.trend.length)state.trend=list(d.trend);
+    if(state.followToday)state.windowEnd=d.date;
+    if(state.windowEnd===d.date||!state.trend.length)state.trend=list(d.trend);
+    else {
+      const updatedDays=new Map(list(d.trend).map(row=>[row.date,row]));
+      state.trend=state.trend.map(row=>updatedDays.get(row.date)||row);
+    }
     state.date=d.date;
     $("date").value=d.date;
     $("date").max=d.today||localDate();
@@ -69,13 +94,16 @@ async function load(){
   }catch(error){
     if(version!==state.version)return;
     $("connection").textContent="连接中断";
-    if(!state.data || state.date!==state.data.date){$("content").innerHTML=`<div class="panel empty">本地账本读取失败。${esc(error.message)} ${btn("重试",'data-action="retry"',"tiny")}</div>`;}
+    $("content").inert=false;
+    $("content").setAttribute("aria-busy","false");
+    if(!state.data || state.date!==state.data.date){lastMarkup="";$("content").innerHTML=`<div class="panel empty">本地账本读取失败。${esc(error.message)} ${btn("重试",'data-action="retry"',"tiny")}</div>`;}
     timer=setTimeout(load,8000);
   }
 }
 function pickDate(value,reset){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(value))return;
   if(value>($("date").max||localDate())){toast("请选择今天或更早的日期");$("date").value=state.date;return;}
+  state.followToday=value===(state.data?.today||localDate());
   state.date=value;$("date").value=value;
   if(reset){state.windowEnd=value;state.trend=[];if(state.view==="models")state.period="day";}
   if($("drawer").open)$("drawer").close();
@@ -100,15 +128,20 @@ function chart(){
   let y=Array.from({length:divisions+1},(_,i)=>`<span>${esc(valueLabel((divisions-i)*step))}</span>`).join("");
   let grid=Array.from({length:divisions+1},(_,i)=>`<span class="gridline ${i===0?"zero":""}" style="--fraction:${i/divisions}"></span>`).join("");
   const dense=rows.length>10;
+  const selected=rows.findIndex(row=>row.date===state.date);
+  const dateLabels=new Set();
+  for(const i of [selected,0,rows.length-1,8,16,24]){
+    if(i>=0&&i<rows.length&&[...dateLabels].every(j=>Math.abs(i-j)>=3))dateLabels.add(i);
+  }
   const bars=rows.map((r,i)=>{
     const raw=Number(r[state.metric])||0, priced=!isCost||covered(r);
     const empty=!r.events;
     const label=empty?"—":priced?valueLabel(raw):"待计价";
     const active=r.date===state.date;
-    const tip=`${r.date} · ${empty?"无记录":label+(!isCost?"Token":"")}`;
-    return `<button type="button" class="bar-day ${active?"active":""} ${!priced||empty?"no-value":""}" data-day="${esc(r.date)}" title="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${active}"><span class="bar" style="--height:${Math.max(0,Math.min(1,raw/ceiling))}">${!dense||active?`<span class="bar-value">${esc(label)}</span>`:""}</span>${!dense||active||i===0||i===rows.length-1||i%8===0?`<span class="bar-date">${esc(r.date.slice(dense?8:5).replace("-","/"))}</span>`:""}</button>`;
+    const tip=`${r.date} · ${empty?"无记录":label+(!isCost?"Token":"")}${isCost&&partial(r)?` · 已计价小计 · ${coverage(r)}`:""}`;
+    return `<button type="button" class="bar-day ${active?"active":""} ${!priced||empty?"no-value":""}" data-day="${esc(r.date)}" title="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${active}"><span class="bar" style="--height:${Math.max(0,Math.min(1,raw/ceiling))}">${!dense||active?`<span class="bar-value">${esc(label)}</span>`:""}</span>${!dense||dateLabels.has(i)?`<span class="bar-date">${esc(r.date.slice(dense?8:5).replace("-","/"))}</span>`:""}</button>`;
   }).join("");
-  return `<section class="panel panel-inner">${header("每日用量",`<div class="chart-tools"><select id="metric" aria-label="趋势指标"><option value="tokens" ${!isCost?"selected":""}>Token</option><option value="cost" ${isCost?"selected":""}>费用</option></select><select id="days" aria-label="趋势范围"><option value="7" ${state.days===7?"selected":""}>近7天</option><option value="30" ${state.days===30?"selected":""}>近30天</option></select></div>`)}<div class="chart"><div class="ticks">${y}</div><div class="plot ${dense?"bars-dense":""}">${grid}${bars}</div></div></section>`;
+  return `<section class="panel panel-inner">${header("每日用量",`<div class="chart-tools"><select id="metric" aria-label="趋势指标"><option value="tokens" ${!isCost?"selected":""}>Token</option><option value="cost" ${isCost?"selected":""}>费用</option></select><select id="days" aria-label="趋势范围"><option value="7" ${state.days===7?"selected":""}>近7天</option><option value="30" ${state.days===30?"selected":""}>近30天</option></select></div>`)}<div class="chart"><div class="ticks">${y}</div><div class="plot ${dense?"bars-dense":""}">${grid}${bars}</div></div>${isCost&&rows.some(partial)?'<p class="footnote">部分日期仅显示已计价用量的小计。</p>':""}</section>`;
 }
 function toolShares(d){
   const entries=new Map();
@@ -121,12 +154,12 @@ function toolShares(d){
 }
 function modelTable(rows,empty){
   return table([["具体模型"],["公司"],["使用工具"],["Token",1],["API折算费用",1]],rows.map(r=>[
-    btn(r.model,`data-receipt-model="${esc(r.model)}" data-source="${esc(r.source)}"`),esc(r.company||"未知"),esc(r.source),fmt(r.tokens),expense(r)
+    btn(r.model,`data-receipt-model="${esc(r.model)}" data-source="${esc(r.source)}" data-company="${esc(r.company)}"`),esc(r.company||"未知"),esc(r.source),fmt(r.tokens),expense(r)
   ]),empty);
 }
 function overview(d){
   const t=d.totals;
-  return `<div class="stack"><section class="panel hero"><canvas id="ribbon" aria-hidden="true"></canvas><div class="hero-metrics"><div class="metric"><div class="metric-label">当日Token</div><strong class="metric-value">${fmt(t.tokens)}</strong></div><div class="metric"><div class="metric-label">API折算费用</div><strong class="metric-value ${covered(t)?"":"unknown"}">${esc(amount(t))}</strong>${btn("按官方价折算 · 查看收据 ↗",'data-action="receipt"',"receipt-link")}${coverage(t)?`<small class="cell-note">${esc(coverage(t))}</small>`:""}</div></div></section><div class="pair">${chart()}${toolShares(d)}</div><section class="panel panel-inner">${header("模型用量排行",btn("查看全部 ↗",'data-action="day-models"'))}${modelTable(list(d.models).slice(0,8))}</section></div>`;
+  return `<div class="stack"><section class="panel hero"><canvas id="ribbon" aria-hidden="true"></canvas><div class="hero-metrics"><div class="metric"><div class="metric-label">当日Token</div><strong class="metric-value">${fmt(t.tokens)}</strong></div><div class="metric"><div class="metric-label">${partial(t)?"已计价小计":"API折算费用"}</div><strong class="metric-value ${covered(t)?"":"unknown"}">${esc(amount(t))}</strong>${btn("按官方价折算 · 查看收据 ↗",'data-action="receipt"',"receipt-link")}${coverage(t)?`<small class="cell-note">${esc(coverage(t))}</small>`:""}</div></div></section><div class="pair">${chart()}${toolShares(d)}</div><section class="panel panel-inner">${header("模型用量排行",btn("查看全部 ↗",'data-action="day-models"'))}${modelTable(list(d.models).slice(0,8))}</section></div>`;
 }
 function drawRibbon(){
   const c=$("ribbon");if(!c)return;
@@ -163,7 +196,7 @@ function models(d){
   for(const row of rows){for(const key of Object.keys(total))total[key]+=Number(row[key])||0;}
   const range=`<div class="period-group" role="group" aria-label="模型统计范围">${[["day","所选日期"],["all","全部历史"]].map(([v,l])=>`<button data-period="${v}" aria-pressed="${state.period===v}">${l}</button>`).join("")}</div>`;
   const when=state.period==="all"?"全部已记录历史":esc(d.date);
-  return `<section class="panel panel-inner">${header("按具体模型查看",range)}<div class="view-actions"><select id="company-filter" aria-label="筛选公司">${options(all.map(r=>r.company),state.company,"全部公司")}</select><select id="source-filter" aria-label="筛选使用工具">${options(byCompany.map(r=>r.source),state.source,"全部工具")}</select><select id="model-filter" aria-label="筛选模型">${options(matching.map(r=>r.model),state.model,"全部模型")}</select>${btn("查看费用收据 ↗",'data-action="filtered-receipt"')}</div><p class="filter-total">${when}<span>合计<strong>${fmt(total.tokens)}Token</strong></span><span>API折算<strong>${esc(amount(total))}</strong></span>${coverage(total)?`<small>${esc(coverage(total))}</small>`:""}</p>${modelTable(rows,state.period==="all"?"该范围暂无已记录用量。":"该日期暂无记录。")}</section>`;
+  return `<section class="panel panel-inner">${header("按具体模型查看",range)}<div class="view-actions"><select id="company-filter" aria-label="筛选公司">${options(all.map(r=>r.company),state.company,"全部公司")}</select><select id="source-filter" aria-label="筛选使用工具">${options(byCompany.map(r=>r.source),state.source,"全部工具")}</select><select id="model-filter" aria-label="筛选模型">${options(matching.map(r=>r.model),state.model,"全部模型")}</select>${btn("查看费用收据 ↗",'data-action="filtered-receipt"')}</div><p class="filter-total">${when}<span>合计<strong>${fmt(total.tokens)}Token</strong></span><span>${partial(total)?"已计价小计":"API折算"}<strong>${esc(amount(total))}</strong></span>${coverage(total)?`<small>${esc(coverage(total))}</small>`:""}</p>${modelTable(rows,state.period==="all"?"该范围暂无已记录用量。":"该日期暂无记录。")}</section>`;
 }
 function projects(d){
   return `<section class="panel panel-inner">${header("当日项目用量")}${table([["项目"],["用量记录",1],["Token",1],["API折算费用",1]],list(d.projects).map(r=>[btn(r.project||"未归属项目",`data-project="${esc(r.project)}"`),fmt(r.events),fmt(r.tokens),expense(r)]))}</section>`;
@@ -216,17 +249,33 @@ function prices(d){
   const heads=[["模型 / 公司"],["单次请求档位"],["输入",1],["缓存读取",1],["输出",1],["缓存写入",1],["核价日期"],["依据"]];
   return `<section class="panel panel-inner">${header("官方API价格",btn(p.refreshing?"正在更新…":"刷新官方价格",`data-action="refresh-prices" ${p.refreshing?"disabled":""}`,"tiny"))}<p class="subtext">单位为美元/百万Token。${esc(p.message||"")}</p>${table(heads,rows,"暂无已核实价格。")}</section>`;
 }
+function focusKey(node){
+  if(!node||node===document.body)return "";
+  if(node.id)return `#${CSS.escape(node.id)}`;
+  const attributes=[...node.attributes].filter(a=>a.name.startsWith("data-"));
+  return attributes.length?node.localName+attributes.map(a=>`[${a.name}="${CSS.escape(a.value)}"]`).join(""):"";
+}
 function render(){
-  nav();const d=state.data;if(!d)return;
+  nav();
+  const d=state.data;
+  if(!d||d.date!==state.date)return;
   const busy=d.status?.scanning;
-  $("connection").textContent=busy?"正在扫描":"本地账本";$("connection").classList.toggle("busy",!!busy);
-  $("content").innerHTML=({overview,models,projects,activity,sources,prices}[state.view])(d);
-  $("content").setAttribute("aria-busy","false");
+  $("connection").textContent=busy?"正在扫描":"本地账本";
+  $("connection").classList.toggle("busy",!!busy);
+  const content=$("content");
+  const markup=({overview,models,projects,activity,sources,prices}[state.view])(d);
+  content.inert=false;
+  content.setAttribute("aria-busy","false");
+  if(markup===lastMarkup)return;
+  const focus=content.contains(document.activeElement)?focusKey(document.activeElement):"";
+  lastMarkup=markup;
+  content.innerHTML=markup;
+  if(focus)content.querySelector(focus)?.focus({preventScroll:true});
   drawRibbon();
 }
 function drawer(title,body){
   $("drawer-title").textContent=title;$("drawer-body").innerHTML=body;
-  if(!$("drawer").open)$("drawer").showModal();
+  if(!$("drawer").open){opener=focusKey(document.activeElement);$("drawer").showModal();}
   $("drawer").scrollTop=0;
 }
 function receiptDetail(r){
@@ -241,7 +290,7 @@ async function receipt(model="",source="",company=""){
   const period=state.view==="models"?state.period:"day";
   const id=++state.receiptVersion;
   drawer("费用收据",'<div class="empty">正在读取用量和价格…</div>');
-  const q=new URLSearchParams({date:state.date});if(model)q.set("model",model);if(source)q.set("source",source);if(period==="all")q.set("period","all");
+  const q=new URLSearchParams({date:state.date});if(model)q.set("model",model);if(source)q.set("source",source);if(company)q.set("company",company);if(period==="all")q.set("period","all");
   try{
     const data=await get(`/api/receipt?${q}`);if(id!==state.receiptVersion||!$("drawer").open)return;
     const rows=list(data.rows).filter(r=>!company||r.company===company).map(r=>{
@@ -289,7 +338,12 @@ document.addEventListener("change",e=>{
   }
 });
 $("close-drawer").onclick=()=>$("drawer").close();
-$("drawer").addEventListener("close",()=>{state.receiptVersion++;});
+$("drawer").addEventListener("close",()=>{
+  if($("drawer").open)return;
+  state.receiptVersion++;
+  if(document.activeElement===document.body&&opener)document.querySelector(opener)?.focus({preventScroll:true});
+  opener="";
+});
 $("drawer").addEventListener("click",e=>{if(e.target===$("drawer")&&e.clientX<$("drawer").getBoundingClientRect().left)$("drawer").close();});
 window.addEventListener("hashchange",()=>{const v=location.hash.slice(1);if(Object.hasOwn(titles,v)&&state.view!==v){state.view=v;render();}});
 window.addEventListener("resize",drawRibbon);

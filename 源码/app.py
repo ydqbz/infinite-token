@@ -1,11 +1,10 @@
-"""Infinite Token 1.0.0 — local Windows desktop launcher and loopback API."""
+"""Infinite Token — local Windows desktop launcher and loopback API."""
 import argparse
 import datetime as dt
 import json
 import mimetypes
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -17,12 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ledger import Ledger, ZONE
+import migration
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
-const visit = crypto.randomUUID();
 function ping() {fetch('/api/heartbeat',{method:'POST',headers:{'X-Infinite-Token':'1'},cache:'no-store'}).catch(()=>{});}
 ping();setInterval(ping,25000);document.addEventListener('visibilitychange',ping);
 })();"""
@@ -55,6 +54,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.same_host():
             return self.result({"error":"地址无效"},403)
+        self.server.last_visit = time.monotonic()
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
                     days = min(366,max(1,int(query.get("days",["7"])[0])))
                     return self.result(self.server.ledger.data(day,days))
                 return self.result(self.server.ledger.receipt(day,query.get("model",[None])[0],
-                    query.get("source",[None])[0],query.get("period",["day"])[0]))
+                    query.get("source",[None])[0],query.get("period",["day"])[0],query.get("company",[None])[0]))
             if path == "/lifecycle.js":
                 return self.send_content(HEARTBEAT,"text/javascript")
             file = (WEB / urllib.parse.unquote(path).lstrip("/")).resolve()
@@ -162,13 +162,16 @@ def previous_instance(path):
 
 def main():
     parser = argparse.ArgumentParser(description="Infinite Token V"+VERSION)
-    parser.add_argument("--data-dir",type=Path,default=BASE/"数据")
+    parser.add_argument("--data-dir",type=Path)
     parser.add_argument("--no-browser",action="store_true")
     parser.add_argument("--no-price-refresh",action="store_true")
     parser.add_argument("--port",type=int,default=0)
     parser.add_argument("--port-file",type=Path)
     parser.add_argument("--version",action="version",version=VERSION)
     args = parser.parse_args()
+    use_default = args.data_dir is None
+    if use_default:
+        args.data_dir = BASE/"数据"
     args.data_dir.mkdir(parents=True,exist_ok=True)
     descriptor = args.data_dir / "instance.json"
     # Windows automatically releases the byte-range lock if a process exits abruptly.
@@ -199,6 +202,8 @@ def main():
         server.instance = secrets.token_hex(16)
         server.stopping = threading.Event()
         server.last_visit = time.monotonic()
+        if use_default:
+            migration.install_previous(BASE,args.data_dir)
         server.ledger = Ledger(args.data_dir)
         descriptor.write_text(json.dumps(dict(port=server.server_port,instance=server.instance)),encoding="utf8")
         if args.port_file:

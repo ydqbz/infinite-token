@@ -6,6 +6,62 @@ from ledger import Ledger
 
 
 class LedgerTests(unittest.TestCase):
+    def test_csv_correction_reprices_unknown_model_and_zero_retracts_only_one_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            app = Ledger(directory)
+            file = directory/"input.csv"
+            header = "id,timestamp,tool,model,total,input,cached,write5,write1h,output\n"
+            other = "other,2026-12-08T12:00:00Z,Editor,gpt-6.2-astra,50,50,0,0,0,0\n"
+            with patch("adapters.discover",return_value={}), patch("extra_sources.discover",return_value={"外部用量":[file]}):
+                for model,amount,expected,priced in [
+                    ("gpt-6.2-astra",100,150,150), ("new-model",90,140,50), ("new-model",0,50,50)
+                ]:
+                    file.write_text(header+other+f"same,2026-12-08T12:00:00Z,Editor,{model},{amount},{amount},0,0,0,0\n",encoding="utf8")
+                    app._scan()
+                    data = app.data("2026-12-08",7)
+                    self.assertEqual(data["totals"]["tokens"],expected)
+                    self.assertEqual(data["totals"]["pricedTokens"],priced)
+                    self.assertEqual(sum(g["tokens"] for g in data["allModels"]),expected)
+                    receipts = app.receipt("2026-12-08",period="all",company="OpenAI")["rows"]
+                    self.assertEqual(sum(g["tokens"] for g in receipts),priced)
+
+    def test_missing_source_clears_file_count_and_old_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = Ledger(td)
+            bad = Path(td)/"bad.csv"
+            bad.write_text("broken",encoding="utf8")
+            with patch("adapters.discover",return_value={}), patch("extra_sources.discover",return_value={"外部用量":[bad]}):
+                app._scan()
+            with patch("adapters.discover",return_value={}), patch("extra_sources.discover",return_value={}):
+                app._scan()
+                source = next(s for s in app.data("2026-12-08",7)["sources"] if s["source"]=="外部用量")
+                self.assertEqual(source["files"],0)
+                self.assertNotIn("读取失败",source["note"])
+
+    def test_upgrade_only_replaces_confirmed_legacy_ids(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = Ledger(td)
+            day = "2026-12-08"
+            stamp = day+"T12:00:00Z"
+            def event(key,count):
+                return dict(key=key,ts=stamp,model="unknown",total=count,complete=False)
+            log = Path(td)/"test.jsonl"
+            log.touch()
+            with patch("adapters.parse_file",return_value=[event("old",10),event("only-in-old-db",9)]):
+                app._import_file("Codex",log,log.stat(),"before")
+            with app.db() as db:
+                db.execute("INSERT INTO legacy_codex SELECT uid FROM events")
+            with patch("adapters.parse_file",return_value=[event("response",12)]), patch("migration.old_codex_ids",return_value=["old"]):
+                app._import_file("Codex",log,log.stat(),"after")
+                app._import_file("Codex",log,log.stat(),"after")
+            self.assertEqual(app.data(day,7)["totals"]["tokens"],21)
+            with app.db() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT uid FROM legacy_codex")],["only-in-old-db"])
+            with patch("adapters.parse_file",return_value=[]), patch("migration.old_codex_ids",return_value=["only-in-old-db"]):
+                app._import_file("Codex",log,log.stat(),"replay-only")
+            self.assertEqual(app.data(day,7)["totals"]["tokens"],12)
+
     def test_repeat_import_midnight_missing_price_and_rollback(self):
         with tempfile.TemporaryDirectory() as td:
             directory = Path(td)

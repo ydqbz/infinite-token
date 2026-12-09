@@ -138,10 +138,132 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(adapters.NoMeasuredUsage):
             self.parse("Antigravity",p)
         f=self.lines("antigravity/brain/chat/.system_generated/logs/transcript_full.jsonl",[
-            dict(created_at=STAMP,step_index=3,input_tokens=11,output_tokens=4,cache_read_tokens=8)])
+            dict(type="PLANNER_RESPONSE",created_at=STAMP,step_index=3,input_tokens=11,output_tokens=4,cache_read_tokens=8)])
         self.assertIn(f,adapters.related_files("Antigravity",p))
         row=self.parse("Antigravity",p)[0]
         self.assertEqual((row["session"],row["total"]),("chat",23))
+
+    def native(self, response, counts, ts=STAMP, thread="child", turn="request"):
+        return dict(type="token_usage_record",timestamp=ts,payload=dict(
+            thread_id=thread,turn_id=turn,response_id=response,model="measured-model",usage=counts))
+
+    def test_codex_prefers_native_in_mixed_log_and_finds_unpaired_call(self):
+        a,b,c=token(20,3),token(40,5),token(9,3)
+        path=self.lines("mixed.jsonl",[
+            dict(type="session_meta",payload=dict(id="child")),context("context-label"),
+            self.native("a",a),usage(a,a),self.native("b",b,LATER),
+            usage(c,token(69,11),LATER)])
+        rows=self.parse("Codex",path)
+        self.assertEqual(sorted((x["total"],x["model"]) for x in rows),
+                         [(12,"context-label"),(23,"measured-model"),(45,"measured-model")])
+
+    def test_different_calls_with_same_counts_are_not_deduped(self):
+        data=token(42,7)
+        path=self.lines("two.jsonl",[dict(type="session_meta",payload=dict(id="child")),
+                        context(),self.native("a",data),self.native("b",data,LATER),
+                        usage(data,token(84,14),LATER)])
+        rows=self.parse("Codex",path)
+        self.assertEqual(len(rows),2)
+        self.assertEqual(sum(row["total"] for row in rows),98)
+
+    def test_summary_can_precede_measured_response_and_record_can_repeat(self):
+        data=token(20,3)
+        p=self.lines("child.jsonl",[context(),usage(data,data),self.native("response",data,LATER),
+                                  self.native("response",data,LATER)])
+        rows=self.parse("Codex",p)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["model"],"measured-model")
+
+    def test_partial_file_does_not_duplicate_old_cumulative_after_native(self):
+        data=token(20,5)
+        path=self.lines("child.jsonl",[context(),self.native("only",data),
+                                usage(total=token(990,500),ts=LATER)])
+        self.assertEqual([r["total"] for r in self.parse("Codex",path)],[25])
+
+    def test_partial_file_keeps_measured_and_proven_residual(self):
+        path=self.lines("child.jsonl",[context(),usage(total=token(30,5)),
+                            self.native("second",token(20,3)),usage(total=token(64,10),ts=LATER)])
+        rows=self.parse("Codex",path)
+        self.assertEqual(sorted(r["total"] for r in rows),[16,23,35])
+
+    def test_mismatched_last_does_not_add_charge_to_explained_interval(self):
+        p=self.lines("child.jsonl",[context(),usage(total=token(10,2)),
+                    self.native("a",token(25,3)),usage(token(999,10),token(35,5),LATER)])
+        self.assertEqual(sorted(e["total"] for e in self.parse("Codex",p)),[12,28])
+
+    def test_codex_counter_reset_starts_new_epoch(self):
+        p=self.lines("reset.jsonl",[context(),usage(total=token(100,20)),
+                    usage(total=token(15,3),ts=LATER)])
+        rows=self.parse("Codex",p)
+        self.assertEqual([r["total"] for r in rows],[120,18])
+
+    def test_partial_counter_regression_is_unpriced(self):
+        p=self.lines("regression.jsonl",[context(),usage(total=token(10,2,8)),
+                    usage(total=token(20,3,2),ts=LATER)])
+        rows=self.parse("Codex",p)
+        self.assertEqual((rows[-1]["total"],rows[-1]["complete"]),(11,False))
+
+    def test_embedded_parent_header_does_not_replace_child(self):
+        meta=dict(type="session_meta",payload=dict(id="child",forked_from_id="parent",
+                    timestamp=STAMP,subagent_history_start_ordinal=20))
+        foreign=dict(type="session_meta",payload=dict(id="parent",cwd="parent"))
+        replay=dict(usage(token(100,10),token(100,10)),ordinal=5)
+        actual=dict(usage(token(20,3),token(120,13),LATER),ordinal=26)
+        path=self.lines("fork.jsonl",[meta,foreign,replay,
+                    dict(context(),ordinal=21),actual])
+        rows=self.parse("Codex",path)
+        self.assertEqual([(r["total"],r["project"],r["session"]) for r in rows],
+                         [(23,"E:/工作","child")])
+
+    def test_legacy_subagent_ordinal_is_not_evidence_of_replay(self):
+        meta=dict(type="session_meta", payload=dict(id="child", parent_thread_id="parent",
+                  subagent_history_start_ordinal=80))
+        path=self.lines("legacy-agent.jsonl",[meta,dict(context(),ordinal=5),
+                        dict(usage(token(5,2),token(5,2)),ordinal=11)])
+        self.assertEqual(self.parse("Codex",path)[0]["total"],7)
+
+    def test_claude_partial_rows_do_not_discard_other_responses(self):
+        rows=[message(100,25),message(1,1),message(1,1)]
+        rows[1]["message"].update(id="partial",usage=dict(output_tokens=3,total_tokens=25))
+        rows[2]["message"].update(id="known-only",usage=dict(input_tokens=9))
+        a,b,c=self.parse("Claude Code",self.lines("claude.jsonl",rows))
+        self.assertTrue(a["complete"])
+        self.assertEqual((b["total"],b["complete"],b["input"]),(25,False,None))
+        self.assertEqual((c["total"],c["complete"],c["total_is_lower_bound"]),(9,False,True))
+
+    def test_claude_subagent_has_own_session_identity(self):
+        r=dict(message(3,4),isSidechain=True,agentId="example")
+        out=self.parse("Claude Code",self.lines("agent-example.jsonl",[r]))[0]
+        self.assertEqual((out["session"],out["parent_session"]),("chat/agent-example","chat"))
+
+    def test_transcript_filter_and_repeat_keep_richest_response(self):
+        base=dict(type="PLANNER_RESPONSE",model_id="concrete-model",created_at=STAMP,
+                  input_tokens=10,output_tokens=2,response_id="answer",step_index=6)
+        path=self.lines("antigravity/brain/chat/.system_generated/logs/transcript_full.jsonl",
+                    [dict(base,type="USER_INPUT",response_id="fake"),base,
+                     dict(base,created_at=LATER,output_tokens=8)])
+        rows=self.parse("Antigravity",path)
+        self.assertEqual([(r["model"],r["total"]) for r in rows],[("concrete-model",18)])
+
+    def test_transcript_pair_fallback_without_database(self):
+        full=self.lines("antigravity/brain/chat/.system_generated/logs/transcript_full.jsonl",
+                        [dict(type="USER_INPUT")])
+        other=self.lines("antigravity/brain/chat/.system_generated/logs/transcript.jsonl",
+                         [dict(type="PLANNER_RESPONSE",step_index=0,created_at=STAMP,
+                               input_tokens=9,output_tokens=1)])
+        self.assertIn(other,adapters.related_files("Antigravity",full))
+        self.assertEqual(self.parse("Antigravity",full)[0]["total"],10)
+
+    def test_db_and_transcript_share_response_id_and_merge_distinct_ids(self):
+        counts=field(2,10)+field(3,2)+field(11,b"a")
+        epoch=int(dt.datetime.fromisoformat(STAMP.replace("Z","+00:00")).timestamp())
+        db=self.database(field(1,field(4,counts)+field(9,field(4,field(1,epoch)))))
+        r=dict(type="PLANNER_RESPONSE",step_index=1,created_at=STAMP,input_tokens=10,output_tokens=2)
+        self.lines("antigravity/brain/chat/.system_generated/logs/transcript_full.jsonl",
+                   [dict(r,response_id="a"),dict(r,response_id="b"),dict(r,step_index=3)])
+        rows=self.parse("Antigravity",db)
+        self.assertEqual(len(rows),2)
+        self.assertEqual(sum(r["total"] for r in rows),24)
 
     def test_invalid_usage_line_rolls_back_file(self):
         p=self.lines("bad.jsonl",[])
