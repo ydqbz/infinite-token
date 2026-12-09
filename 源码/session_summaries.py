@@ -47,7 +47,8 @@ def _clean(value):
     text = re.sub(r"-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)","…",text,flags=re.I)
     text = re.sub(r"\x60{3}[\s\S]*?(?:\x60{3}|$)"," ",text)
     text = re.sub(r"!?\[([^]\n]{0,100})\]\((?:[^)\n]+)\)",r"\1",text)
-    text = re.sub(r"\b(?:authorization\s*[:=]\s*)?bearer\s+[\w./+=-]+", "…", text, flags=re.I)
+    # Strip the scheme and its credential together before masking individual keys.
+    text = re.sub(r"\b(?:authorization[\"']?\s*[:=]\s*[\"']?\s*(?:basic|token|bearer)|bearer)\s+[\w./+~=-]+", "…", text, flags=re.I)
     text = re.sub(r"""(?i)["']?(?:(?:[a-z0-9]+[_-])*(?:token|secret|key|password|passwd|cookie)|authorization|口令|密钥|密码)["']?\s*[:：=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s，。,;}]+)""","…",text)
     text = SECRET.sub("…",PATH_OR_URL.sub("…",text))
     return re.sub(r"[*\x60#]","",text).strip()
@@ -169,7 +170,7 @@ class Topics:
                 return ("子任务："+_short(self.result or self.brief,78),"summary")
             return (self.title,"title") if self.title else None
         subjects=[s for s in (self.first,self.recent) if s]
-        if self.result and not any(re.search(r"讨论|暂时不要|不用实施|先不|不要修改|不要执行|plan only|discussion only",s,re.I) for s in subjects):
+        if self.result and not any(re.search(r"讨论|可行性|暂时不要|不用实施|先不|不要修改|不要执行|(?:别|不必|暂不)(?:实现|实施|动手)|plan only|discussion only",s,re.I) for s in subjects):
             terms=_words(self.result)
             matches=[bool(terms & _words(s)) for s in subjects]
             if any(matches):

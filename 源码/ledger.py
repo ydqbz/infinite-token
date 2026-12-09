@@ -253,7 +253,7 @@ class Ledger:
         for source,path in dict.fromkeys(indexes + inputs):
             try:
                 stat = path.stat()
-                signature = f"2:{stat.st_size}:{stat.st_mtime_ns}"
+                signature = f"3:{stat.st_size}:{stat.st_mtime_ns}"
                 if source == "Antigravity":
                     for related in sorted(adapters.related_files(source,path)):
                         side = related.stat()

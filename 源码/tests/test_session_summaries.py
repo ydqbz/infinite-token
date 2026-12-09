@@ -60,6 +60,18 @@ class SummaryReaders(unittest.TestCase):
         for item in ("dummy","AGENTS","干扰","系统秘密","内部推理","工具结果","无关"):
             self.assertNotIn(item,label)
 
+    def test_authorization_header_masks_scheme_and_value(self):
+        for scheme in ("Basic", "Bearer", "Token"):
+            with self.subTest(scheme=scheme):
+                label,_=self.codex(message("user",f"修复登录失败 Authorization: {scheme} demo-short-value"))
+                self.assertIn("登录",label)
+                self.assertNotIn("demo-short-value",label)
+
+    def test_feasibility_question_survives_partial_result(self):
+        label,_=self.codex(message("user","先评估图书清单导出的可行性，暂时别实现"),
+                           message("assistant","已验证图书清单的样本数据","final_answer"))
+        self.assertIn("可行性",label)
+
     def test_subagent_filters_replay_and_keeps_own_final(self):
         rows=[record("session_meta",{"id":"child","forked_from_id":"parent",
                                      "thread_source":"subagent","subagent_history_start_ordinal":12}),
