@@ -11,6 +11,8 @@ CLAUDE_LIST = "https://www-cdn.anthropic.com/files/4zrzovbb/website/3684c2faafb9
 DS_LAUNCH = "https://api-docs.deepseek.com/img/v4.1_260910_price_en.jpeg"
 DS_PRICES = "https://api-docs.deepseek.com/quick_start/pricing/"
 AUDITED_THROUGH = "2026-12-09"
+# Public API launch confirmed by the November 17 entries in the OpenAI API changelog.
+RELEASES = {model: ("2026-11-17", CHANGELOG) for model in ("gpt-6.2-astra", "gpt-6.2-sol")}
 
 
 def schedules(seeds):

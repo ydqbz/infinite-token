@@ -1,0 +1,493 @@
+"""Per-observation-second metering for active, uncompressed Codex and Claude JSONL files.
+
+The persistent ledger remains authoritative for usage days and pricing. The live
+view follows append offsets only while the local interface is asking for them.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import threading
+import time
+from collections import OrderedDict, deque
+from pathlib import Path
+
+import adapters
+import source_paths
+
+SOURCES = ("Codex", "Claude Code")
+DISCOVERY_INTERVAL = 8
+HOT_AGE = 300
+BASELINE_BYTES = 512 * 1024
+MAX_LINE = 2 * 1024 * 1024
+POLL_BUDGET = 8 * 1024 * 1024
+READ_CHUNK = 128 * 1024
+SEEN_LIMIT = 32768
+
+
+def default_roots(directory):
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home()/".codex")
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()/".claude")
+    roots = {"Codex": [codex/"sessions"], "Claude Code": [claude/"projects"]}
+    for source, paths in source_paths.read_roots(directory).items():
+        if source not in roots:
+            continue
+        for name in paths:
+            path = Path(name)
+            child = path / ("sessions" if source == "Codex" else "projects")
+            roots[source].append(child if child.is_dir() else path)
+    return roots
+
+
+def _seconds(value):
+    try:
+        return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+class CodexState:
+    """Remember turn attribution, one cumulative baseline, and unmatched reports."""
+    def __init__(self, path):
+        self.owner = path.stem
+        self.parent = self.turn = self.model = ""
+        self.have_header = False
+        self.fresh_session = False
+        self.previous = {}
+        self.pending = deque(maxlen=256)
+        self.legacy = deque(maxlen=256)
+        self.fork_time = None
+
+    def parse(self, r, start_after):
+        p = r.get("payload")
+        if not isinstance(p, dict):
+            return
+        kind = r.get("type")
+        if kind == "session_meta":
+            owner = p.get("id") or p.get("session_id") or self.owner
+            if not self.have_header:
+                self.owner = owner
+                self.parent = p.get("forked_from_id") or ""
+                self.fork_time = _seconds(p.get("timestamp"))
+                self.fresh_session = (not self.parent and start_after is not None
+                                      and (self.fork_time or 0) >= start_after)
+                self.model = p.get("model") or self.model
+                self.have_header = True
+            return
+        if kind == "turn_context":
+            self.model = p.get("model") or self.model
+            self.turn = p.get("turn_id") or ""
+            return
+        stamp = r.get("timestamp")
+        if kind == "token_usage_record":
+            raw = p.get("usage")
+            if not isinstance(raw, dict) or not raw:
+                return
+            owner = p.get("thread_id") or self.owner
+            if self.parent and owner != self.owner:
+                return
+            turn = p.get("turn_id") or self.turn
+            uid = (adapters._key("codex-response", p["response_id"]) if p.get("response_id")
+                   else adapters._key("codex-measured", owner, turn, adapters._stamp(stamp), sorted(raw.items())))
+            if any(key == uid for key, *_ in self.pending):
+                return
+            event = adapters._codex_event(raw, stamp, p.get("model") or self.model, "", owner, uid, True, "")
+            if not event:
+                return
+            signature = (owner, turn, adapters._usage_signature(raw))
+            alias = None
+            for candidate in self.legacy:
+                if candidate[0] == signature:
+                    alias = candidate[1]
+                    self.legacy.remove(candidate)
+                    break
+            if not alias:
+                self.pending.append((uid, raw, p.get("thread_token_usage")))
+            return event, alias
+
+        if kind != "event_msg" or p.get("type") != "token_count":
+            return
+        info = p.get("info")
+        if not isinstance(info, dict):
+            return
+        cumulative = info.get("total_token_usage")
+        raw = info.get("last_token_usage")
+        single = isinstance(raw, dict) and bool(raw)
+        previous = self.previous
+        delta = {}
+        if isinstance(cumulative, dict) and cumulative:
+            if cumulative == previous:
+                return
+            self.previous = cumulative
+            delta = adapters._snapshot_delta(cumulative, previous)
+        else:
+            cumulative = {}
+        recent = list(self.pending)
+        self.pending.clear()
+        if not single:
+            # A log may start mid-conversation. The first cumulative snapshot
+            # alone cannot establish how much was added since monitoring began.
+            if not delta or (not previous and (not self.fresh_session or recent)):
+                return
+            raw = delta
+        if not raw:
+            return
+        if recent:
+            if any(adapters._usage_signature(u) == adapters._usage_signature(raw) or
+                   all(u.get(k) == v for k, v in raw.items()) or (cumulative and cumulative == total)
+                   for _, u, total in recent):
+                return
+            if delta:
+                residual = adapters._subtract_native(delta, [u for _, u, _ in recent])
+                if residual is not None and residual.get("total_tokens") == 0:
+                    return
+                if not single:
+                    raw = residual
+                    if not raw:
+                        return
+        if self.parent and self.fork_time and (_seconds(stamp) or 0) < self.fork_time:
+            return
+        uid = adapters._key("codex", self.turn or self.owner, adapters._stamp(stamp), sorted((cumulative or raw).items()))
+        event = adapters._codex_event(raw, stamp, info.get("model") or p.get("model") or self.model,
+                                      "", self.owner, uid, single, "")
+        if event:
+            self.legacy.append(((self.owner, self.turn, adapters._usage_signature(raw)), uid))
+            return event, None
+
+
+class Cursor:
+    def __init__(self, source, path, stat, offset):
+        self.source = source
+        self.path = path
+        self.offset = offset
+        self.mtime_ns = stat.st_mtime_ns
+        self.identity = (stat.st_dev, stat.st_ino)
+        self.initialized = offset == 0
+        self.baselined = False
+        self.codex = CodexState(path) if source == "Codex" else None
+        self.line = bytearray()
+        self.discard = False
+        self.anchor = b""
+
+    def decode(self, line, start_after):
+        if not line.strip() or (self.codex and adapters._codex_ignored(line[:1024])):
+            return
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            return
+        if self.codex:
+            return self.codex.parse(obj, start_after)
+        event = adapters.claude_metering_record(obj, self.path)
+        return (event, None) if event else None
+
+
+class LiveUsage:
+    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic):
+        self.directory = Path(directory)
+        self.config = roots
+        self.clock = clock
+        self.mono = monotonic
+        self.lock = threading.Lock()
+        self._clear()
+
+    def _clear(self):
+        self.started = None
+        self.last_poll = None
+        self.discovery = None
+        self.files = {}
+        self.hot = set()
+        self.known_dirs = set()
+        self.roots = {}
+        self.seen = OrderedDict()
+        self.history = OrderedDict()
+        self.partial = False
+        self.bytes_read = 0
+        self.rotation = 0
+
+    def stop(self):
+        with self.lock:
+            self._clear()
+
+    def _discover(self, now, first):
+        """Inventory metadata occasionally. Closed historical logs are never decoded."""
+        self.roots = self.config if self.config is not None else default_roots(self.directory)
+        present = set()
+        known_dirs = set()
+        direct_files = set()
+        for source in SOURCES:
+            for root in self.roots.get(source, []):
+                root = Path(root)
+                if root.is_file():
+                    if root.suffix.lower() == ".jsonl":
+                        present.add((source, root))
+                        direct_files.add((source, root))
+                    continue
+                for folder, dirs, names in os.walk(root):
+                    directory = Path(folder)
+                    known_dirs.add((source, directory))
+                    dirs[:] = [d for d in dirs if d != "archived_sessions"]
+                    for name in names:
+                        if name.endswith(".jsonl"):
+                            present.add((source, directory/name))
+        for source, path in present:
+            try:
+                stat = path.stat()
+                if (source, path) not in self.files:
+                    self.files[source, path] = Cursor(source, path, stat, stat.st_size if first else 0)
+                    self.files[source, path].baselined = first
+                    if first and stat.st_size and now-stat.st_mtime < HOT_AGE:
+                        cursor = self.files[source, path]
+                        with path.open("rb") as raw:
+                            raw.seek(max(0, cursor.offset-32))
+                            cursor.anchor = raw.read(min(32, cursor.offset))
+                cursor = self.files[source, path]
+                if ((source, path) in direct_files or now-stat.st_mtime < HOT_AGE
+                        or stat.st_size != cursor.offset or stat.st_mtime_ns != cursor.mtime_ns):
+                    self.hot.add((source, path))
+                else:
+                    self.hot.discard((source, path))
+            except OSError:
+                continue
+        for key in self.files.keys()-present:
+            del self.files[key]
+            self.hot.discard(key)
+        self.known_dirs = known_dirs
+        self.discovery = self.mono()
+
+    def _discover_changes(self):
+        # Appending to an existing file need not change its directory's mtime.
+        # Windows directory listings can keep a stale size while the writer
+        # holds its handle open, even after the bytes are readable.
+        pending = list(self.known_dirs)
+        while pending:
+            source, folder = pending.pop()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        try:
+                            key = (source, Path(entry.path))
+                            if entry.is_dir(follow_symlinks=False):
+                                if (entry.name != "archived_sessions" and key not in self.known_dirs
+                                        and not os.path.isjunction(entry.path)):
+                                    self.known_dirs.add(key)
+                                    pending.append(key)
+                                continue
+                            if not entry.name.endswith(".jsonl") or key in self.hot:
+                                continue
+                            cursor = self.files.get(key)
+                            if cursor is None:
+                                self.files[key] = Cursor(source, key[1], key[1].stat(), 0)
+                            else:
+                                stat = key[1].stat() if os.name == "nt" else entry.stat()
+                                if stat.st_size == cursor.offset and stat.st_mtime_ns == cursor.mtime_ns:
+                                    continue
+                            self.hot.add(key)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    def _remember(self, event, alias):
+        uid, total = event["key"], event["total"]
+        old = max(self.seen.get(uid, 0), self.seen.get(alias, 0))
+        self.seen[uid] = max(old, total)
+        self.seen.move_to_end(uid)
+        if len(self.seen) > SEEN_LIMIT:
+            self.seen.popitem(last=False)
+        return max(0, total-old)
+
+    def _consume(self, cursor, line, bucket):
+        try:
+            pair = cursor.decode(line, self.started if bucket is not None else None)
+            if not pair:
+                return
+            event, alias = pair
+            continuation = cursor.baselined and cursor.source == "Claude Code" and event["key"] in self.seen
+            added = self._remember(event, alias)
+            if bucket is not None and added and (continuation or (_seconds(event["ts"]) or 0) >= int(self.started)):
+                key = cursor.source, event["model"]
+                group = bucket.setdefault(key, [0, set()])
+                group[0] += added
+                group[1].add(event["session"])
+        except (ValueError, UnicodeError, KeyError, TypeError, OverflowError):
+            self.partial = True
+
+    def _prime(self, cursor, stream):
+        end = cursor.offset
+        # A turn may continue after Boost starts. Restore only bounded header/
+        # tail state and any previous Claude reply high-water marks.
+        start = max(0, end-BASELINE_BYTES)
+        if start and cursor.codex:
+            stream.seek(0)
+            header = stream.readline(min(start, BASELINE_BYTES))
+            if header.endswith(b"\n"):
+                self._consume(cursor, header, None)
+        stream.seek(start)
+        old = stream.read(end-start)
+        if start:
+            old = old.partition(b"\n")[2]
+        rows = old.split(b"\n")
+        for row in rows[:-1]:
+            self._consume(cursor, row, None)
+        # An event straddling the start boundary belongs to the old partial
+        # line. If fully buffered, establish its baseline on completion.
+        cursor.discard = bool(rows[-1]) or (start > 0 and not old and not self._ends_in_lf(stream,end))
+        stream.seek(max(0,end-32))
+        cursor.anchor = stream.read(min(32,end))
+        cursor.initialized = True
+
+    @staticmethod
+    def _ends_in_lf(stream, offset):
+        stream.seek(offset-1)
+        return stream.read(1) == b"\n"
+
+    def _tail(self, key, bucket, budget):
+        cursor = self.files[key]
+        stat = cursor.path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if cursor.identity != identity or stat.st_size < cursor.offset:
+            cursor = self.files[key] = Cursor(*key, stat, 0)
+        if stat.st_size == cursor.offset and stat.st_mtime_ns == cursor.mtime_ns:
+            return 0
+        with cursor.path.open('rb') as stream:
+            if cursor.anchor:
+                stream.seek(cursor.offset-len(cursor.anchor))
+                if stream.read(len(cursor.anchor)) != cursor.anchor:
+                    cursor = self.files[key] = Cursor(*key, stat, 0)
+            if not cursor.initialized:
+                self._prime(cursor, stream)
+            cursor.mtime_ns = stat.st_mtime_ns
+            stream.seek(cursor.offset)
+            read = 0
+            while read < budget:
+                block = stream.readline(min(budget-read, READ_CHUNK))
+                if not block:
+                    break
+                read += len(block)
+                cursor.anchor = (cursor.anchor[-32:] + block[-32:])[-32:]
+                if not cursor.discard:
+                    if len(cursor.line)+len(block) > MAX_LINE:
+                        cursor.line.clear()
+                        cursor.discard = True
+                        self.partial = True
+                    elif not cursor.line and cursor.codex and adapters._codex_ignored(block[:1024]):
+                        cursor.discard = True
+                    else:
+                        cursor.line.extend(block)
+                if block.endswith(b"\n"):
+                    if not cursor.discard:
+                        self._consume(cursor, cursor.line, bucket)
+                    cursor.line.clear()
+                    cursor.discard = False
+            cursor.offset += read
+            self.bytes_read += read
+            if cursor.offset < stat.st_size:
+                self.partial = True
+            else:
+                cursor.baselined = True
+            return read
+
+    def sample(self):
+        with self.lock:
+            now, mono = self.clock(), self.mono()
+            if self.last_poll is not None and mono-self.last_poll > 10:
+                self._clear()  # a closed tab must not release idle-period usage on return
+            first = self.started is None
+            if first:
+                self.started = now
+            self.last_poll = mono
+            self.partial = False
+            if first or mono-self.discovery >= DISCOVERY_INTERVAL:
+                self._discover(now, first)
+            else:
+                self._discover_changes()
+            second = int(now)
+            observation = self.history.setdefault(second, {"usage": {}, "partial": False})
+            budget = POLL_BUDGET
+            if not first:
+                paths = sorted(self.hot)
+                start = self.rotation % len(paths) if paths else 0
+                self.rotation += 1
+                for key in paths[start:] + paths[:start]:
+                    if budget <= 0:
+                        self.partial = True
+                        break
+                    try:
+                        budget -= self._tail(key, observation["usage"], min(2*1024*1024,budget))
+                    except (FileNotFoundError, NotADirectoryError):
+                        self.hot.discard(key)
+                    except OSError:
+                        self.partial = True
+            observation["partial"] |= self.partial
+            for key in list(self.history):
+                if key <= second-60 or key > second:
+                    del self.history[key]
+            points = []
+            for stamp, observation in self.history.items():
+                models = [{"model": model, "source": source, "tokens": count, "sessions": len(sessions)}
+                          for (source, model), (count, sessions) in observation["usage"].items()]
+                models.sort(key=lambda item: -item["tokens"])
+                points.append({"second": stamp, "tokens": sum(v["tokens"] for v in models),
+                               "models": models, "partial": observation["partial"]})
+            return {"second": second, "started": int(self.started), "points": points, "sources": list(SOURCES),
+                    "watching": len(self.hot), "partial": self.partial}
+
+
+class LiveMonitors:
+    """Separate append cursors for windows that enable Boost at different times."""
+    MAX_CLIENTS = 8
+    IDLE_TTL = 30
+
+    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic):
+        self.directory = directory
+        self.roots, self.clock, self.mono = roots, clock, monotonic
+        self.lock = threading.Lock()
+        self.clients = {}
+        # Late GETs from a closed subscription must not allocate another reader.
+        self.closed = OrderedDict()
+
+    @staticmethod
+    def _id(value):
+        if value in (None, "", "legacy"):
+            return "legacy"
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+            raise ValueError("实时监控订阅编号无效")
+        return value.lower()
+
+    def _expire(self, now):
+        self.clients = {key: entry for key, entry in self.clients.items()
+                        if now-entry[0] < self.IDLE_TTL}
+        while self.closed and now-next(iter(self.closed.values())) >= self.IDLE_TTL:
+            self.closed.popitem(last=False)
+
+    def sample(self, client_id=None):
+        key = self._id(client_id)
+        with self.lock:
+            now = self.mono()
+            self._expire(now)
+            if key in self.closed:
+                raise ValueError("此实时监控订阅已结束")
+            current = self.clients.get(key)
+            if current is None:
+                if len(self.clients) >= self.MAX_CLIENTS:
+                    raise ValueError("同时监控的窗口数已达上限")
+                monitor = LiveUsage(self.directory, roots=self.roots, clock=self.clock, monotonic=self.mono)
+            else:
+                monitor = current[1]
+            self.clients[key] = (now, monitor)
+        return monitor.sample()
+
+    def stop(self, client_id=None):
+        key = self._id(client_id)
+        with self.lock:
+            now = self.mono()
+            self._expire(now)
+            self.clients.pop(key, None)
+            if key != "legacy":
+                self.closed[key] = now
+                self.closed.move_to_end(key)
+                if len(self.closed) > self.MAX_CLIENTS*8:
+                    self.closed.popitem(last=False)
+        return {"stopped": True}

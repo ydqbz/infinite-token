@@ -396,53 +396,61 @@ def _codex(path):
             yield row
 
 
+def claude_metering_record(r, path):
+    msg = r.get("message")
+    if r.get("type") != "assistant" or not isinstance(msg, dict):
+        return None
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    input_count = usage.get("input_tokens")
+    output = usage.get("output_tokens")
+    cached = usage.get("cache_read_input_tokens", 0)
+    split = usage.get("cache_creation")
+    malformed_split = split is not None and not isinstance(split, dict)
+    if split is None or malformed_split:
+        split = {}
+    write5 = split.get("ephemeral_5m_input_tokens", 0)
+    write1h = split.get("ephemeral_1h_input_tokens", 0)
+    known_ttl = sum(v for v in (write5,write1h) if _integer(v))
+    written = usage.get("cache_creation_input_tokens", known_ttl)
+    known_written = max(written, known_ttl) if _integer(written) else known_ttl
+    known = known_written + sum(v for v in (input_count,output,cached) if _integer(v))
+    complete = (not malformed_split and _integer(written) and written >= known_ttl
+                and all(_integer(v) for v in (input_count,output,cached,write5,write1h)))
+    reported = usage.get("total_tokens")
+    total = reported if _integer(reported) and reported >= known else known
+    if reported is not None:
+        complete = complete and reported == known
+    if not total:
+        return None
+    parent = r.get("sessionId") or path.stem
+    agent = r.get("agentId") if r.get("isSidechain") else None
+    session = f"{parent}/agent-{agent}" if agent else parent
+    ident = msg.get("id") or r.get("requestId") or r.get("uuid")
+    key = _key("claude", ident) if ident else _key("claude", parent, r.get("timestamp"), usage)
+    event = _row(r.get("timestamp"), msg.get("model"), r.get("cwd"), session, key,
+                 input=input_count if _integer(input_count) else None,
+                 cached=cached if _integer(cached) else None,
+                 write5=write5 if _integer(write5) else None,
+                 write1h=write1h if _integer(write1h) else None,
+                 unknown_write=max(0,known_written-known_ttl),
+                 output=output if _integer(output) else None, total=total,
+                 complete=complete, single_request=True, detail="Claude Code")
+    if not complete and not (_integer(reported) and reported >= known):
+        event["total_is_lower_bound"] = True
+    if agent:
+        event.update(agent_id=agent, parent_session=parent)
+    return event
+
+
 def _claude(path):
     best = {}
     for r in _records(path):
-        msg = r.get("message")
-        if r.get("type") != "assistant" or not isinstance(msg, dict):
+        event = claude_metering_record(r, path)
+        if event is None:
             continue
-        usage = msg.get("usage")
-        if not isinstance(usage, dict):
-            continue
-        input_count = usage.get("input_tokens")
-        output = usage.get("output_tokens")
-        cached = usage.get("cache_read_input_tokens", 0)
-        split = usage.get("cache_creation")
-        malformed_split = split is not None and not isinstance(split, dict)
-        if split is None or malformed_split:
-            split = {}
-        write5 = split.get("ephemeral_5m_input_tokens", 0)
-        write1h = split.get("ephemeral_1h_input_tokens", 0)
-        known_ttl = sum(v for v in (write5,write1h) if _integer(v))
-        written = usage.get("cache_creation_input_tokens", known_ttl)
-        known_written = max(written, known_ttl) if _integer(written) else known_ttl
-        known = known_written + sum(v for v in (input_count,output,cached) if _integer(v))
-        complete = (not malformed_split and _integer(written) and written >= known_ttl
-                    and all(_integer(v) for v in (input_count,output,cached,write5,write1h)))
-        reported = usage.get("total_tokens")
-        total = reported if _integer(reported) and reported >= known else known
-        if reported is not None:
-            complete = complete and reported == known
-        if not total:
-            continue
-        parent = r.get("sessionId") or path.stem
-        agent = r.get("agentId") if r.get("isSidechain") else None
-        session = f"{parent}/agent-{agent}" if agent else parent
-        ident = msg.get("id") or r.get("requestId") or r.get("uuid")
-        key = _key("claude", ident) if ident else _key("claude", parent, r.get("timestamp"), usage)
-        event = _row(r.get("timestamp"), msg.get("model"), r.get("cwd"), session, key,
-                     input=input_count if _integer(input_count) else None,
-                     cached=cached if _integer(cached) else None,
-                     write5=write5 if _integer(write5) else None,
-                     write1h=write1h if _integer(write1h) else None,
-                     unknown_write=max(0,known_written-known_ttl),
-                     output=output if _integer(output) else None, total=total,
-                     complete=complete, single_request=True, detail="Claude Code")
-        if not complete and not (_integer(reported) and reported >= known):
-            event["total_is_lower_bound"] = True
-        if agent:
-            event.update(agent_id=agent, parent_session=parent)
+        key, total, complete = event['key'], event['total'], event['complete']
         old = best.get(key)
         if old is None or (total, complete) >= (old["total"],old["complete"]):
             best[key] = event

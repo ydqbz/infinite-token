@@ -1,0 +1,48 @@
+.home-columns {display:grid;gap:16px;grid-template-columns:minmax(0,1.55fr) minmax(235px,1fr);align-items:start}
+.home-analysis,.home-context {display:grid;gap:16px;align-content:start;min-width:0}
+.home-columns .panel,#studio-trend {min-width:0}
+.daily-trend{container-type:inline-size}.daily-trend .panel-header{flex-wrap:wrap}.trend-graph{display:flex;gap:5px;height:172px;margin:18px 0 32px;padding:2px 0;min-width:0}.trend-y{width:3.9em;flex:none;display:flex;flex-direction:column;justify-content:space-between;text-align:right;font-size:11px;color:var(--muted);padding:2px 0}.trend-body{min-width:0;position:relative;flex:1;margin-right:6px}.trend-body svg,.trend-targets{position:absolute;inset:0;width:100%;height:100%}.trend-line,.trend-grid{fill:none;vector-effect:non-scaling-stroke}.trend-grid{stroke:var(--line);stroke-width:1;stroke-dasharray:3 5}.trend-line{stroke:var(--studio-accent-text,var(--red));stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.trend-targets{display:flex}.trend-day{position:relative;background:transparent!important;border:0!important;height:100%;padding:0;flex:1;min-width:0;border-radius:0}.trend-day:hover,.trend-day:focus-visible{background:color-mix(in srgb,var(--red) 8%,transparent)!important}.trend-day.measured i{position:absolute;top:var(--point);left:50%;width:5px;height:5px;border-radius:50%;background:var(--studio-accent-text,var(--red));transform:translate(-50%,-50%)}.trend-day.measured[aria-pressed=true] i{box-shadow:0 0 0 3px color-mix(in srgb,var(--red) 30%,transparent)}.trend-day small{position:absolute;top:calc(100% + 5px);left:50%;transform:translateX(-50%);font-size:11px;white-space:nowrap;color:var(--muted)}.trend-body.dense .trend-day:not(.marked) small{display:none}.trend-foot{font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:11px}.trend-foot strong{margin-left:8px;color:var(--ink);font-weight:550}
+.estimate-stack{display:grid;align-content:start;gap:12px;min-width:0}.estimate-inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:12px;margin:14px 0 18px}.estimate-inputs label{font-size:12px;color:var(--muted)}.estimate-inputs input{display:block;width:100%;margin-top:5px;padding:8px;border-radius:6px;background:var(--panel);color:var(--ink);border:1px solid var(--line)}.estimate-result{display:flex;gap:10px;align-items:baseline;border-top:1px solid var(--line);padding-top:12px;flex-wrap:wrap}.estimate-result span,.estimate-result small,.price-estimate .panel-header small{font-size:12px;color:var(--muted)}.estimate-result strong{font-weight:550;font-size:24px}.estimate-result small{margin-left:auto}.pricing-page .price-layout{min-height:max(480px,calc(100dvh - 205px))}.price-estimate{min-width:0}
+#update-motion{width:75px;height:42px;display:none;margin:16px 0 -13px;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}#update-window:is([data-phase="checking"],[data-phase="current"]) #update-motion{display:block}.update-track{stroke:var(--line)}.update-sweep{stroke:var(--studio-accent-text,var(--red));stroke-dasharray:30 70;animation:check-loop 1.3s linear infinite}.update-tick{display:none;stroke:var(--studio-accent-text,var(--red));stroke-dasharray:100}
+#update-window[data-phase="current"] :is(.update-sweep,.update-track){display:none}#update-window[data-phase="current"] .update-tick{display:block;animation:check-done .5s ease-out}
+@keyframes check-loop{to{stroke-dashoffset:-100}}@keyframes check-done{from{stroke-dashoffset:100}to{stroke-dashoffset:0}}
+@container(max-width:500px){.trend-body.dense .trend-day:not(.end) small{display:none}.trend-body:not(.dense) .trend-day:nth-child(even):not(.end) small{display:none}}
+@media(max-width:1050px){
+  .home-columns {grid-template-columns:minmax(0,1fr)}
+  .home-analysis,.home-context {display:contents}
+  .home-context .si-mini {grid-row:2}
+}
+@container(max-width:690px){.pricing-page .price-layout{min-height:0}}
+html[data-motion="off"] :is(.update-tick,.update-sweep){animation:none}
+@media(prefers-reduced-motion:reduce){.update-sweep,.update-tick{animation:none!important}}
+.trend-value {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  -webkit-text-stroke: 3px var(--panel);
+  paint-order: stroke fill;
+}
+.trend-value:is([data-priority="0"], [data-priority="1"]) {color: var(--ink)}
+.trend-detail:not([hidden]) + .trend-summary {display: none}
+.hero .metric-value {position: relative}
+/* The transparent text remains selectable and is read as one number. */
+.metric-exact {position: absolute; inset: 0; opacity: 0}
+.metric-glyphs {user-select: none; pointer-events: none}
+.metric-glyphs > span::before {content: attr(data-glyph)}
+.metric-digit {display: inline-block; width: calc(1ch - .035em); text-align: center}
+.metric-digit-change {
+  animation: ledger-digit-in 300ms cubic-bezier(.2,.7,.2,1) both;
+}
+@keyframes ledger-digit-in {
+  from {opacity: .4; transform: translateY(.16em)}
+  to {opacity: 1; transform: translateY(0)}
+}
+html[data-motion="off"] .metric-digit-change {animation: none}
+@media (prefers-reduced-motion: reduce) {.metric-digit-change {animation: none}}

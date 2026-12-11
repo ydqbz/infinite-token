@@ -2,10 +2,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from ledger import Ledger
+from ledger import Ledger, rank
 
 
 class LedgerTests(unittest.TestCase):
+    def test_session_order_is_stable_across_page_boundaries(self):
+        tied = [dict(tokens=100, events=1, model="model", session=f"s{i:02}") for i in range(21)]
+        first = dict(tokens=200, events=1, session="first")
+        second = dict(tokens=100, events=2, session="second")
+        self.assertEqual(rank([*reversed(tied), second, first]), [first, second, *tied])
+
     def test_child_without_own_text_can_show_only_an_explicit_parent_topic(self):
         import os
         import sqlite3

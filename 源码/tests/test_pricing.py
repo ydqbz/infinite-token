@@ -130,8 +130,13 @@ class PriceTests(unittest.TestCase):
                 return {updated["model"]: updated}, "部分更新"
             return {}, "价格格式变动"
         with patch.object(pricing, "_refresh_company", side_effect=partial):
-            result = pricing.refresh(self.directory)
+            progress = []
+            result = pricing.refresh(self.directory, lambda completed, verified: progress.append((completed, verified)))
         self.assertEqual(result["state"], "partial")
+        self.assertEqual([c for c,_ in progress], [1,2,3,4])
+        self.assertEqual(progress[-1], (4,1))
+        self.assertEqual(result["changedModels"], [self.catalog[0]["model"]])
+        self.assertEqual(result["failedSources"], sorted(pricing.URLS))
         self.assertEqual(pricing.catalog(self.directory)[0]["input"], 7)
         self.assertEqual(len(list((self.directory/"price-history").glob("*.json"))), 1)
         self.assertEqual(pricing.status(self.directory), result)
@@ -202,6 +207,53 @@ class PriceTests(unittest.TestCase):
         book=pricing.RateBook(self.directory,self.catalog)
         self.assertEqual(book.lookup(row["model"],"2026-12-04")["input"],1.23)
         self.assertFalse(book.lookup(row["model"],"2026-12-05")["applicable"])
+        gap = book.lookup(row["model"], "2026-12-05")
+        self.assertEqual((gap["evidenceState"], gap["lastObservedOn"]), ("reference","2026-12-04"))
+        self.assertIsNone(gap["input"])
+
+    def test_before_public_release_returns_no_price_even_with_later_snapshots(self):
+        book = pricing.RateBook(self.directory, self.catalog)
+        row = book.lookup("gpt-6.2-astra", "2026-10-10")
+        self.assertEqual((row["evidenceState"], row["releasedOn"]), ("prelaunch","2026-11-17"))
+        self.assertTrue(all(row[k] is None for k in [*pricing.LABELS,"checked","long","latestChange"]))
+        self.assertEqual(book.lookup("gpt-6.2-astra","2026-11-17")["evidenceState"], "published")
+        self.assertEqual(book.lookup("gpt-6.2-astra",pricing.SNAPSHOT)["evidenceState"], "verified")
+        self.assertEqual(book.lookup("gpt-4o","2026-10-10")["evidenceState"], "unavailable")
+
+    def test_historical_changes_only_show_verified_values_known_by_that_date(self):
+        book = pricing.RateBook(self.directory, self.catalog)
+        prior = book.lookup("gpt-5.6-sol","2026-08-17")
+        self.assertIsNone(prior["latestChange"])
+        changed = book.lookup("gpt-5.6-sol","2026-08-24")["latestChange"]
+        self.assertEqual((changed["previousOn"], changed["observedOn"]), ("2026-08-20","2026-08-23"))
+        self.assertIn({"band":"标准档","label":"普通输入","from":5,"to":4}, changed["items"])
+        self.assertEqual(book.lookup("gpt-5.6-sol","2026-09-10")["latestChange"], changed)
+
+    def test_rate_changes_include_discontinued_new_zero_and_context_threshold(self):
+        old = {"write30":None,"write12h":0,"threshold":None,"long":None}
+        new = {"write30":0,"write12h":None,"threshold":250000,"long":{"input":4}}
+        changes = pricing._rate_changes(old, new)
+        self.assertEqual(len(changes), 4)
+        self.assertIn({"band":"标准档","label":pricing.LABELS["write30"],"from":None,"to":0}, changes)
+        self.assertIn({"band":"标准档","label":pricing.LABELS["write12h"],"from":0,"to":None}, changes)
+        self.assertIn({"band":"长上下文档","label":"普通输入","from":None,"to":4}, changes)
+        self.assertIn({"band":"长上下文档","label":"输入门槛","from":None,"to":250000,"unit":"tokens"}, changes)
+        self.assertEqual(pricing._rate_changes(new, dict(new, threshold=272000)), [
+            {"band":"长上下文档","label":"输入门槛","from":250000,"to":272000,"unit":"tokens"}
+        ])
+
+    def test_old_snapshot_preserves_its_own_threshold_and_change(self):
+        base = self.catalog[0]
+        old = dict(base, checked="2026-12-08", threshold=250000)
+        pricing._atomic_json(self.directory/"price-history"/"2026-12-08.json", {"catalog":[old]})
+        book = pricing.RateBook(self.directory, self.catalog)
+        prior = book.lookup(base["model"], "2026-12-08")
+        self.assertEqual(prior["threshold"], 250000)
+        self.assertEqual(pricing.quote_row(usage(model=base["model"],input=260000),prior)["band"], "长上下文档")
+        current = book.lookup(base["model"], "2026-12-09")
+        self.assertEqual(current["threshold"], 272000)
+        self.assertIn({"band":"长上下文档","label":"输入门槛","from":250000,"to":272000,"unit":"tokens"},
+                      current["latestChange"]["items"])
 
     def test_conflicting_intraday_observations_are_pending(self):
         sample=self.catalog[0]

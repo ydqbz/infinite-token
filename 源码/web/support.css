@@ -64,12 +64,24 @@
 .support-cta:hover,.update-primary:hover {background:#f09f95;color:#211717}
 .contact-methods {grid-area:contacts;display:flex;flex-direction:column}
 .contact-methods ul {display:grid;align-content:stretch;flex:1;list-style:none;padding:0;margin:10px 0 0}
-.contact-methods li {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
-.contact-methods li>div {display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.contact-methods li {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+.contact-methods li>div {min-width:0;display:flex;align-items:baseline;gap:2px 12px;flex-wrap:wrap}
+.contact-mark {
+  display:grid;place-items:center;width:32px;height:32px;border-radius:8px;
+  color:var(--mark-ink);background:var(--mark-bg);
+}
+.contact-mark::before {
+  content:"";width:21px;height:21px;background:currentColor;
+  mask:var(--mark-icon) center/contain no-repeat;
+}
+.contact-wechat {--mark-icon:url("/assets/contact-wechat.svg");--mark-ink:#09883f;--mark-bg:#dcf7e5}
+.contact-qq {--mark-icon:url("/assets/contact-qq.svg");--mark-ink:#1269a0;--mark-bg:#dff2fc}
+.contact-douyin {--mark-icon:url("/assets/contact-douyin.svg");--mark-ink:#fff;--mark-bg:#17181c;border:1px solid #53555d}
+@media (forced-colors:active){.contact-mark::before{forced-color-adjust:none;background:CanvasText}}
 .contact-methods li .contact-type {min-width:2.5em}
 .contact-methods li:first-child {border-top:0}
 .contact-methods li:last-child {padding-bottom:0}
-.contact-methods code {font:16px/1.6 Consolas,monospace;color:#f3eef0}
+.contact-methods code {min-width:0;overflow-wrap:anywhere;font:16px/1.6 Consolas,monospace;color:var(--ink)}
 .copy-contact {font-size:12px;padding:6px 12px}
 #update-window {
   inset:0;
@@ -92,6 +104,44 @@
 @media(prefers-reduced-motion:reduce){#update-window[open]{animation:none}}
 .update-head {display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600}
 .update-head .close {margin-left:auto}
+#whats-new {
+  margin: auto;
+  inset: 0;
+  --note-pad: clamp(20px, 2.5vw, 48px);
+  width: min(57vw, 1440px);
+  min-width: min(680px, calc(100vw - 28px));
+  height: fit-content;
+  max-height: min(72dvh, calc(100dvh - 40px));
+  padding: 0;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  box-shadow: 0 18px 64px #0006;
+}
+#whats-new::backdrop {background: #08080ab8}
+#whats-new[open] {display:grid; grid-template-rows:auto auto minmax(0,1fr) auto}
+#whats-new .update-head {margin:var(--note-pad) var(--note-pad) 0; color:var(--muted)}
+#whats-new h2 {margin:10px var(--note-pad) 16px; width:fit-content; font-size:clamp(26px,2.2vw,44px); line-height:1.25; outline:0}
+#whats-new .change-list {
+  margin:0; min-height:0; padding:0 var(--note-pad) 8px;
+  overflow:auto; overscroll-behavior:contain; scrollbar-color:var(--dim) transparent;
+}
+.change-list > div {border-top:1px solid var(--line); padding:clamp(8px,.46vw,12px) 0; overflow-wrap:anywhere}
+.change-list dt {font-size:clamp(16px,1.15vw,23px); font-weight:620}
+.change-list dd {margin:4px 0 0; color:var(--muted); font-size:clamp(13px,.96vw,18px); line-height:1.65}
+#whats-new form {border-top:1px solid var(--line); padding:14px var(--note-pad); text-align:right}
+@media(max-width:760px) {
+  #whats-new {width:calc(100vw - 28px); max-height:calc(100dvh - 24px)}
+}
+@media(max-height:440px) {
+  #whats-new {max-height:calc(100dvh - 24px)}
+  #whats-new .update-head {display:none}
+  #whats-new[open]{grid-template-rows:auto minmax(0,1fr) auto}
+  #whats-new h2 {margin-block:9px}
+  #whats-new form {padding-block:6px}
+}
 #update-heading {margin:23px 0 5px;font-size:25px;outline:none}
 #update-versions {font:14px/1.6 Consolas,"Microsoft YaHei UI",monospace;color:#c1b8ba}
 #update-result {font-size:14px;margin-top:14px;line-height:1.6;color:#ded6d4}

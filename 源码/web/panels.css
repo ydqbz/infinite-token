@@ -1,0 +1,69 @@
+/* Corner textures stay behind the content, including charts and interactive tables. */
+:where(.panel:not(.hero), .lenspanel, .tool-card, .detail-card) {
+  position: relative;
+  isolation: isolate;
+  --etch: color-mix(in srgb, var(--accent-visible) 66%, var(--ink));
+  --ruling: repeating-radial-gradient(ellipse at 110% -16%,
+    transparent 0 9px, var(--etch) 9.5px 10.2px, transparent 10.9px 18px);
+}
+
+:where(.panel:not(.hero), .lenspanel, .tool-card, .detail-card)::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  inline-size: min(48%, 250px);
+  block-size: min(100%, 92px);
+  border-start-end-radius: inherit;
+  pointer-events: none;
+  background-image: var(--ruling);
+  mask-image: radial-gradient(ellipse at 86% 0%, #000 8%, #0009 50%, transparent 78%);
+  opacity: .19;
+}
+
+:is(.daily-trend, .studio-live, .lenspanel, .si-panels .panel) {
+  --ruling: linear-gradient(to right, var(--etch) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--etch) 1px, transparent 1px);
+}
+:is(.daily-trend, .studio-live, .lenspanel, .si-panels .panel)::before {
+  background-size: 13px 13px;
+  opacity: .13;
+}
+:is(.models-panel, .price-detail, .price-list, .tool-card, .detail-card,
+    .panel:has(.session-table), .panel:has(> .activity)) {
+  --ruling: radial-gradient(circle, var(--etch) 0 1px, transparent 1.2px);
+}
+:is(.models-panel, .price-detail, .price-list, .tool-card, .detail-card,
+    .panel:has(.session-table), .panel:has(> .activity))::before {
+  background-size: 6px 6px;
+  opacity: .22;
+}
+.tool-card { --etch: var(--tone, var(--accent-visible)); }
+.tool-card::before { inline-size: min(40%, 115px); block-size: 48px; }
+.si-providers > .list-pager { grid-column: 1 / -1; }
+
+/* The packaged Han and Latin faces share a baseline, with optical spacing by role. */
+h1, h2, h3 { font-family: var(--interface-font); }
+.topbar h1 { letter-spacing: .015em; line-height: 1.32; }
+.panel-header h2, .si-settings h2, .si-panels h2, .studio-live-head h2,
+.lenspad h2, .drawer-head h2, #update-heading { letter-spacing: .025em; line-height: 1.42; }
+.subheading, .hero-foot, .studio-feed-note { line-height: 1.6; }
+.nav-label { letter-spacing: .025em; }
+.nav-item .icon { flex: 0 0 1.1em; text-align: center; }
+.brand { letter-spacing: -.035em; }
+.table-wrap th { font-size: .9em; font-weight: 520; letter-spacing: .025em; }
+.table-wrap td { line-height: 1.5; }
+.studio-model-name { display: grid; gap: 3px; }
+.studio-model-name b, .modelchip span, .price-row b { letter-spacing: normal; }
+.studio-model-name small, .tool-foot small { line-height: 1.45; }
+.metric-value, .num, .studio-readout strong, .studio-model strong,
+.workspace strong, .day-cell strong, .si-value, .cnnum {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.hero .metric-value { letter-spacing: -.035em; }
+.studio-readout strong { letter-spacing: -.025em; }
+
+@media (forced-colors: active) {
+  :where(.panel:not(.hero), .lenspanel, .tool-card, .detail-card)::before { display: none; }
+}

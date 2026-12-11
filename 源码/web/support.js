@@ -1,15 +1,16 @@
 "use strict";
 
 const supportContacts = [
-  ["微信", "Mihuamei18"],
-  ["QQ", "76548998"],
-  ["抖音", "258417639qh"]
+  ["微信", "Mihuamei18", "wechat"],
+  ["QQ", "76548998", "qq"],
+  ["抖音", "258417639qh", "douyin"]
 ];
 const githubHome = "https://github.com/ydqbz";
 const projectHome = githubHome + "/infinite-token";
 
 function feedbackPage() {
-  const channels = supportContacts.map(([label, value], i) => `<li>
+  const channels = supportContacts.map(([label, value, platform], i) => `<li>
+    <span class="contact-mark contact-${platform}" aria-hidden="true"></span>
     <div><span class="contact-type">${label}</span><code>${value}</code></div>
     <button class="copy-contact" data-copy-contact="${i}" aria-label="复制${label}号">复制</button>
   </li>`).join("");
@@ -84,6 +85,7 @@ function fillReleaseNotes(notes) {
 
 function initSupport() {
   const dialog = $("update-window");
+  const changesDialog = $("whats-new");
   const flowPhases = ["checking", "downloading", "installing"];
   const displayed = new Set();
   let current = {phase: "idle", currentVersion: "", notes: []};
@@ -92,11 +94,55 @@ function initSupport() {
   let revision = 0;
   let pending = false;
   let preferencesLoaded = false;
+  let changesReady = false;
+  let manualFeedback = false;
 
   document.addEventListener("click", event => {
     const button = event.target.closest("button[data-copy-contact]");
     if (button) copyContact(button);
+    if (event.target.closest("[data-show-changes]")) openChanges();
   });
+
+  function openChanges() {
+    if (!changesReady || document.querySelector("dialog[open]")) return;
+    changesDialog.showModal();
+    changesDialog.querySelector(".change-list").scrollTop = 0;
+    $("whats-new-title").focus({preventScroll: true});
+  }
+
+  function showUnreadChanges() {
+    if (preferencesLoaded && !document.hidden && prefs.seenChangeBatch !== changesDialog.dataset.batch) openChanges();
+  }
+
+  // A manual install has the bundled notes. An in-app upgrade can include several releases.
+  async function loadInstalledNotes() {
+    const installed = await get("/api/installed-notes");
+    // Portable installs and in-app upgrades share one acknowledgement per release.
+    changesDialog.dataset.batch = "release-" + installed.version;
+    if (!list(installed.notes).length) return;
+    const rows = changesDialog.querySelector(".change-list");
+    rows.replaceChildren();
+    for (const item of installed.notes) {
+      const group = document.createElement("div");
+      const title = document.createElement("dt");
+      title.textContent = "v" + item.version;
+      group.append(title);
+      for (const line of releaseText(item.body)) {
+        const entry = document.createElement("dd");
+        entry.textContent = line.replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+/, "• ");
+        group.append(entry);
+      }
+      rows.append(group);
+    }
+  }
+
+  function acknowledgeChanges() {
+    if (prefs.seenChangeBatch !== changesDialog.dataset.batch)
+      savePreference({seenChangeBatch: changesDialog.dataset.batch}, {keepalive: true});
+  }
+  changesDialog.addEventListener("submit", acknowledgeChanges);
+  changesDialog.addEventListener("cancel", acknowledgeChanges);
+  changesDialog.addEventListener("close", () => draw(current));
 
   function openUpdate() {
     if (!dialog.open) {
@@ -109,6 +155,14 @@ function initSupport() {
   function draw(snapshot) {
     current = snapshot;
     const {phase, currentVersion, latestVersion, canInstall, installResult} = snapshot;
+    dialog.dataset.phase = phase;
+    if (manualFeedback && ["current","available","error"].includes(phase)) {
+      manualFeedback = false;
+      const result = {current:"已是最新版",available:"有新版本",error:"检查失败"}[phase];
+      $("update-caption").textContent = result;
+      $("check-update").setAttribute("aria-label", result + "，点击再次检查");
+      toast(result + (phase === "current" && currentVersion ? " · v" + currentVersion : ""));
+    }
     const available = phase === "available";
     const progress = phase === "downloading";
     const failure = installResult?.status === "failed";
@@ -158,7 +212,7 @@ function initSupport() {
     $("release-site").hidden = !available || canInstall;
     $("retry-update").hidden = phase !== "error" && phase !== "idle";
     $("done-update").hidden = available;
-    if (document.visibilityState !== "visible" || $("drawer").open || dialog.open) return;
+    if (document.visibilityState !== "visible" || document.querySelector("dialog[open]")) return;
     if (failure && preferencesLoaded && prefs.lastUpdateFailure !== resultKey && !displayed.has(resultKey)) {
       displayed.add(resultKey);
       openUpdate();
@@ -234,6 +288,7 @@ function initSupport() {
   }
 
   $("check-update").addEventListener("click", () => {
+    manualFeedback = true;
     openUpdate();
     if (flowPhases.includes(current.phase)) poll();
     else command("check");
@@ -243,10 +298,16 @@ function initSupport() {
   $("skip-update").addEventListener("click", () => command("skip"));
   $("later-update").addEventListener("click", () => command("later"));
   $("start-update").addEventListener("click", () => command("download"));
-  $("retry-update").addEventListener("click", () => command("check"));
+  $("retry-update").addEventListener("click", () => {manualFeedback = true;command("check");});
   dialog.addEventListener("cancel", event => {event.preventDefault(); dismiss();});
-  document.addEventListener("visibilitychange", () => {if (!document.hidden) poll();});
-  $("drawer").addEventListener("close", () => {if (!dialog.open) draw(current);});
-  prefsReady.then(() => {preferencesLoaded = true; draw(current);});
+  document.addEventListener("visibilitychange", () => {if (!document.hidden) {showUnreadChanges(); poll();}});
+  $("drawer").addEventListener("close", () => {draw(current); showUnreadChanges();});
+  dialog.addEventListener("close", showUnreadChanges);
+  Promise.all([prefsReady, loadInstalledNotes().catch(() => {})]).then(() => {
+    preferencesLoaded = true;
+    changesReady = true;
+    draw(current);
+    showUnreadChanges();
+  });
   poll();
 }

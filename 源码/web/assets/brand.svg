@@ -1,7 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="mark-title">
   <title id="mark-title">Infinite Token · 分词轨迹</title>
   <g transform="rotate(-13 50 48)">
-    <path d="M29 51c6 9 11.3 13.3 17 11.8 8.1-2.1 11.3-19.9 21.1-29.3 6.4-6.1 13.4-5.4 17.7-.9 7 7.5 3.7 22-5.1 27.5-8 5-15.5.4-21.3-8L47.9 37.9c-4.1-5.1-9.1-6.8-14.4-4" fill="none" stroke="#F2EFE8" stroke-width="8" stroke-linecap="butt"/>
-    <path d="M6 47h4.5v4.5H6zm8.2-4.8h6.6v6.6h-6.6zm10.2-6.7h9v8.9h-9z" fill="#EC645A"/>
+    <g fill="none" stroke="#F2EFE8" stroke-width="8">
+      <path id="brand-loop" pathLength="1" d="M29 51c6 9 11.3 13.3 17 11.8 8.1-2.1 11.3-19.9 21.1-29.3 6.4-6.1 13.4-5.4 17.7-.9 7 7.5 3.7 22-5.1 27.5-8 5-15.5.4-21.3-8L47.9 37.9c-4.1-5.1-9.1-6.8-14.4-4"/>
+    </g>
+    <g fill="#EC645A">
+      <path id="brand-pixel-1" d="M6 47h4.5v4.5H6z"/>
+      <path id="brand-pixel-2" d="M14.2 42.2h6.6v6.6h-6.6z"/>
+      <path id="brand-pixel-3" d="M24.4 35.5h9v8.9h-9z"/>
+    </g>
   </g>
 </svg>

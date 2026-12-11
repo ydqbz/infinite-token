@@ -170,6 +170,21 @@ class UpdateManager:
         with self.lock:
             return copy.deepcopy(self.state)
 
+    def installed_notes(self):
+        """Only display a downloaded release's notes once that executable is running."""
+        try:
+            saved = json.loads((self.directory / "更新说明" / (self.current + ".json")).read_text("utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(saved, dict) or saved.get("version") != self.current:
+            return []
+        notes = saved.get("notes")
+        if not isinstance(notes, list):
+            return []
+        return [item for item in notes if isinstance(item, dict)
+                and isinstance(item.get("version"), str) and isinstance(item.get("body"), str)
+                and item["body"].strip()]
+
     def _open(self, url):
         headers = {"User-Agent": "Infinite-Token-Updater/" + self.current}
         if url.startswith(API):
@@ -344,6 +359,13 @@ class UpdateManager:
                 raise UpdateError("下载文件未通过SHA-256完整性检查，请重新下载。")
             archive = cache / pkg["name"]
             os.replace(temp, archive)
+            # Keep the notes offline across updater restart, including any skipped releases.
+            notes_file = self.directory / "更新说明" / (version + ".json")
+            notes_file.parent.mkdir(exist_ok=True)
+            staging = notes_file.with_suffix(".tmp")
+            staging.write_text(json.dumps({"version": version, "notes": self.status()["notes"]},
+                                          ensure_ascii=False), encoding="utf-8")
+            os.replace(staging, notes_file)
             self.on_ready(archive, version, pkg["sha256"])
             with self.lock:
                 self.state["phase"] = "installing"

@@ -25,9 +25,9 @@ function calendar(open){
  if(open){month=(state.date||localDate()).slice(0,7);paintCalendar();$("calendar").querySelector(".chosen")?.focus();}
 }
 function closeCal(focus=true){if(!$("calendar").hidden){calendar(false);if(focus)$("open-calendar").focus();}}
-function savePreference(update){
+function savePreference(update,{keepalive=false}={}){
  Object.assign(prefs,update);
- prefWriteQueue=prefWriteQueue.catch(()=>{}).then(()=>get("/api/preferences",{method:"POST",headers:{"Content-Type":"application/json","X-Infinite-Token":"1"},body:JSON.stringify(update)})).catch(()=>toast("偏好保存失败"));
+ prefWriteQueue=prefWriteQueue.catch(()=>{}).then(()=>get("/api/preferences",{method:"POST",keepalive,headers:{"Content-Type":"application/json","X-Infinite-Token":"1"},body:JSON.stringify(update)})).catch(()=>toast("偏好保存失败"));
 }
 let prefWriteQueue=Promise.resolve();
 let prefsReady;
@@ -47,7 +47,7 @@ function initControls(){
  redrawSize();
  get("/assets/source-icons.json").then(icons=>{extraIcons=icons||{};if(state.view==="sources")render();}).catch(()=>{});
  prefsReady=get("/api/preferences").then(data=>{const valid=Object.fromEntries(Object.entries(data).filter(([k])=>!(k in prefs)));Object.assign(prefs,valid);
- if([14,28,56].includes(prefs.pageSize))panels.pageSize=prefs.pageSize;redrawSize();if(state.data)render();
+ if([14,28,56].includes(prefs.pageSize))panels.pageSize=prefs.pageSize;StudioInsights.apply();redrawSize();if(state.data)render();
  }).catch(()=>{});
  $("open-calendar").onclick=()=>calendar($("calendar").hidden);
  $("previous-date").onclick=()=>{closeCal(false);pickDate(shiftDay(state.date,-1),true);};
@@ -69,7 +69,6 @@ function initControls(){
  handle.addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","ArrowDown","ArrowUp"].includes(e.key)||dialog.classList.contains("maximized"))return;e.preventDefault();const r=dialog.getBoundingClientRect();
  setDrawerSize(r.width+(e.key==="ArrowLeft"?20:e.key==="ArrowRight"?-20:0),r.height+(e.key==="ArrowDown"?20:e.key==="ArrowUp"?-20:0));const b=dialog.getBoundingClientRect();savePreference({drawerWidth:Math.round(b.width),drawerHeight:Math.round(b.height)});});
  window.addEventListener("resize",redrawSize);
- window.addEventListener("resize",()=>{if(state.view==="prices")revealPriceSelection();});
  document.addEventListener("pointerdown",e=>{if(!e.target.closest(".date-control"))closeCal(false);});
  document.addEventListener("keydown",e=>{if($("calendar").hidden)return;if(e.key==="Escape"){e.preventDefault();closeCal();return;}
  const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[e.key],day=e.target.dataset.calendarDay;
@@ -86,7 +85,6 @@ function initControls(){
   else if(k.price!==undefined)panels.priceModel=k.price;
   else if("flowProject" in k){panels.flowProject=k.flowProject;panels.flowModel=0;}
   else if(k.flowModel!==undefined)panels.flowModel=Number(k.flowModel);
-  else if(k.action==="flow-more")panels.allProjects=!panels.allProjects;
   else if(k.action==="flow-retry")flowState.snapshot=null;
   else return;render();
  });
@@ -94,7 +92,8 @@ function initControls(){
  const v=e.target.value;
  if(e.target.id==="cal-month"){if(/^\d{4}-\d{2}$/.test(v)&&v<=($("date").max||localDate()).slice(0,7)){month=v;paintCalendar();}return;}
  if(e.target.id==="page-size"){panels.pageSize=Number(v);panels.page=0;savePreference({pageSize:panels.pageSize});}
- else if(e.target.id==="price-company"){panels.vendor=v;panels.priceModel="";}
+ else if(e.target.id==="price-company"){panels.vendor=v;panels.family="";panels.priceModel="";}
+ else if(e.target.id==="price-family"){panels.family=v;panels.priceModel="";}
  else if(e.target.id==="price-model")panels.priceModel=v;
  else if(e.target.id==="flow-days"){panels.flowDays=Number(v);panels.flowProject=null;panels.flowModel=0;}
  else return;render();

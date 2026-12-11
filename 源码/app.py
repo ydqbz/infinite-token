@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ledger import Ledger, ZONE
+from insights import Insights
+from live_usage import LiveMonitors
 import migration
 import extra_sources
 from flow import ProjectFlow
@@ -23,7 +25,7 @@ from preferences import Preferences
 from updates import UpdateManager
 from install_update import cleanup_finished, start_install
 
-VERSION = "1.3.1"
+VERSION = "1.4.2"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -68,10 +70,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result({"name":"Infinite Token","version":VERSION,"instance":self.server.instance,"pid":os.getpid()})
             if path == "/api/update":
                 return self.result(update_view(self.server))
+            if path == "/api/installed-notes":
+                return self.result({"version": VERSION, "notes": self.server.updates.installed_notes()})
             if path == "/api/status":
                 return self.result(self.server.ledger.status())
+            if path == "/api/prices/status":
+                return self.result(self.server.ledger.price_status())
             if path == "/api/preferences":
                 return self.result(self.server.preferences.get())
+            if path == "/api/live":
+                return self.result(self.server.live.sample(query.get("monitor", [None])[0]))
+            if path == "/api/quotas":
+                return self.result(self.server.insights.quotas())
+            if path == "/api/habits":
+                day = dt.date.fromisoformat(query.get("date", [dt.datetime.now(ZONE).date().isoformat()])[0])
+                return self.result(self.server.insights.habits(day.isoformat(), int(query.get("days", ["7"])[0]),
+                                   query.get("source", [""])[0], query.get("model", [""])[0]))
+            if path == "/api/estimate":
+                return self.result(estimate(self.server.ledger, query))
             if path == "/api/source-roots":
                 return self.result({"roots":extra_sources.read_roots(self.server.ledger.directory)})
             if path in ("/api/data","/api/receipt","/api/flow"):
@@ -104,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.last_visit = time.monotonic()
                 data = data.replace(b"</body>",b'<script src="/lifecycle.js"></script></body>')
             mime = {".js":"text/javascript",".css":"text/css",".html":"text/html",
-                    ".svg":"image/svg+xml"}.get(file.suffix,mimetypes.guess_type(file.name)[0] or "application/octet-stream")
+                    ".svg":"image/svg+xml",".woff2":"font/woff2"}.get(file.suffix,mimetypes.guess_type(file.name)[0] or "application/octet-stream")
             self.send_content(data,mime)
         except (ValueError,OverflowError):
             self.result({"error":"日期、时间范围或数值无效"},400)
@@ -129,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result(update_view(self.server))
             except (ValueError,RuntimeError,OSError) as exc:
                 return self.result({"error":str(exc)[:240]},409)
-        if path in ("/api/preferences","/api/source-roots"):
+        if path in ("/api/preferences","/api/source-roots","/api/quotas","/api/live/stop"):
             try:
                 size = int(self.headers.get("Content-Length","0"))
                 if not 0 < size <= 16384:
@@ -139,6 +155,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("无效的配置")
                 if path == "/api/preferences":
                     return self.result(self.server.preferences.save(data))
+                if path == "/api/quotas":
+                    return self.result(self.server.insights.save_quota(data))
+                if path == "/api/live/stop":
+                    self.server.live.stop(data["monitor"])
+                    return self.result({"ok":True})
                 extra_sources.set_roots(self.server.ledger.directory, data["source"], data["paths"])
                 self.server.ledger.request_scan(after_current=True)
                 return self.result({"roots":extra_sources.read_roots(self.server.ledger.directory)})
@@ -155,6 +176,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/prices/refresh":
             return self.result(self.server.ledger.refresh_prices(),202)
         self.result({"error":"操作不存在"},404)
+
+
+def estimate(ledger, query):
+    day = dt.date.fromisoformat(query.get("date", [""])[0])
+    clock = dt.time.fromisoformat(query.get("time", ["12:00"])[0])
+    model = query.get("model", [""])[0]
+    if clock.tzinfo is not None or not model or len(model) > 180:
+        raise ValueError("无效的请求参数")
+    amounts = {key: int(query.get(key, [0])[0]) for key in
+               ("input", "cached", "output", "write5", "write30", "write1h", "write12h")}
+    if any(n < 0 or n > 10**12 for n in amounts.values()):
+        raise ValueError("Token数超出范围")
+    event = dict(amounts, model=model, ts=dt.datetime.combine(day, clock, ZONE).isoformat(),
+                 total=sum(amounts.values()), complete=True, single_request=True)
+    return ledger.quote_event(event, day.isoformat())
 
 
 def open_window(url,directory):
@@ -226,7 +262,7 @@ def maintain(server,standalone,auto_prices):
             if server.updates.status()["phase"] not in ("downloading","installing"):
                 server.shutdown()
                 return
-        if moment-last_scan >= 180:
+        if moment-last_scan >= server.preferences.scan_seconds():
             server.ledger.request_scan()
             last_scan = moment
         if auto_prices and moment-last_price >= 300:
@@ -306,6 +342,8 @@ def main():
         server.ledger = Ledger(args.data_dir)
         server.flow = ProjectFlow(server.ledger)
         server.preferences = Preferences(args.data_dir)
+        server.insights = Insights(server.ledger, server.preferences)
+        server.live = LiveMonitors(server.ledger.directory)
         portable = getattr(sys,"frozen",False) and os.name == "nt"
         if portable:
             cleanup_finished(BASE)

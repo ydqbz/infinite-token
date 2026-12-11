@@ -51,7 +51,11 @@ def add(group, row):
 
 
 def rank(groups):
-    return sorted(groups, key=lambda row: (-row["tokens"], -row["events"]))
+    # Keep equal-usage rows on the same pages when SQLite returns them in a different order.
+    def order(row):
+        identity = tuple(row.get(field) or "" for field in ("model", "source", "project", "session", "company"))
+        return -row["tokens"], -row["events"], identity
+    return sorted(groups, key=order)
 
 
 class Ledger:
@@ -64,6 +68,7 @@ class Ledger:
         self.price_lock = threading.Lock()
         self.state = {"scanning": False, "message": "准备就绪", "updated": ""}
         self.price_busy = False
+        self._price_status = pricing.status(self.directory)
         self.catalog = pricing.catalog(self.directory)
         self.rate_book = pricing.RateBook(self.directory,self.catalog)
         self._summary_lock = threading.Lock()
@@ -406,23 +411,28 @@ class Ledger:
                 self.request_scan()
 
     def price_status(self):
-        result = dict(pricing.status(self.directory))
         with self.lock:
-            result["refreshing"] = self.price_busy
-        return result
+            return dict(self._price_status, refreshing=self.price_busy)
 
     def refresh_prices(self):
         with self.lock:
             if self.price_busy:
-                return {"refreshing":True}
+                return dict(self._price_status,refreshing=True)
             self.price_busy = True
+            self._price_status = dict(state="refreshing", message="正在核对厂商价格",
+                                      completedSources=0, totalSources=len(pricing.URLS),
+                                      verifiedCount=0, totalModels=len(self.catalog), changedModels=[], failedSources=[])
         threading.Thread(target=self._refresh_prices, daemon=True, name="price-update").start()
-        return {"refreshing":True}
+        return self.price_status()
+
+    def _price_progress(self, completed, verified):
+        with self.lock:
+            self._price_status.update(completedSources=completed, verifiedCount=verified)
 
     def _refresh_prices(self):
         try:
             # Network fetches do not occupy the SQLite writer or delay log discovery.
-            pricing.refresh(self.directory)
+            outcome = pricing.refresh(self.directory, self._price_progress)
             updated = pricing.catalog(self.directory)
             book = pricing.RateBook(self.directory,updated)
             with self.worker_lock, self.price_lock:
@@ -435,10 +445,11 @@ class Ledger:
                     self.catalog,self.rate_book = old
                     raise
         except Exception as exc:
-            self._update(message=f"更新价格未完成（{type(exc).__name__}），可重试")
-        finally:
-            with self.lock:
-                self.price_busy = False
+            outcome = dict(state="failed", message=f"更新价格未完成（{type(exc).__name__}），可重试",
+                           attempted=dt.datetime.now(ZONE).isoformat(timespec="seconds"))
+        with self.lock:
+            self._price_status.update(outcome)
+            self.price_busy = False
 
     def _historical(self, db):
         # All four reads share the caller's SQLite snapshot. Reuse it across

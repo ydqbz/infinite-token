@@ -127,6 +127,9 @@ class UpdateTests(unittest.TestCase):
         path, version, sha = self.handoffs[0]
         self.assertEqual((path.read_bytes(), version, sha), (DATA, "1.11.0", DIGEST))
         self.assertEqual(state["downloadedBytes"], state["totalBytes"])
+        self.assertEqual(self.manager.installed_notes(), [])
+        restarted = UpdateManager(self.directory, version)
+        self.assertEqual(restarted.installed_notes(), state["notes"])
 
     def test_corrupt_file_cleanup_and_retry(self):
         self.check()

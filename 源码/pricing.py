@@ -10,7 +10,8 @@ import os
 import re
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from bisect import bisect_right
 from http.client import HTTPException
 from pathlib import Path
 from sys import float_info
@@ -129,29 +130,31 @@ def _valid_rates(rates, fields):
 
 
 def _restore_row(row, seed, earliest=SNAPSHOT):
-    # Model identity, official URL, billing windows and units belong to this
-    # version's schema. Only a complete, valid set of rates can replace them.
+    # Identity, source and currency belong to the schema. A dated snapshot may
+    # have an earlier, different context threshold; restore its complete pair of tiers.
     date = row.get("checked")
     try:
         checked = dt.date.fromisoformat(date)
     except (TypeError, ValueError):
         return None
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    threshold = row.get("threshold")
     if (date != checked.isoformat() or date < earliest or checked > today or row.get("company") != seed["company"]
-            or row.get("threshold") != seed["threshold"]):
+            or "threshold" not in row or (threshold is not None and
+                (type(threshold) is not int or threshold <= 0 or seed.get("peak")))):
         return None
     fields = set({"OpenAI": OPEN_FIELDS, "Anthropic": CLAUDE_FIELDS, "Google": GOOGLE_FIELDS,
                   "DeepSeek": GOOGLE_FIELDS}[seed["company"]])
     if not _valid_rates(row, fields):
         return None
     long = row.get("long")
-    if seed["threshold"] is not None:
+    if threshold is not None:
         if not _valid_rates(long, fields):
             return None
         long = {key: long[key] for key in fields}
     elif long is not None:
         return None
-    result = dict(seed, **{key: row[key] for key in fields}, checked=date, long=long)
+    result = dict(seed, **{key: row[key] for key in fields}, checked=date, long=long, threshold=threshold)
     if seed.get("peak"):
         if not _valid_rates(row.get("peak"), fields):
             return None
@@ -204,6 +207,21 @@ def status(data_dir):
     return _load(data_dir)[1]
 
 
+def _rate_changes(before, after):
+    changes = []
+    if before.get("threshold") != after.get("threshold"):
+        changes.append({"band":"长上下文档", "label":"输入门槛", "unit":"tokens",
+                        "from":before.get("threshold"), "to":after.get("threshold")})
+    for key, band in ((None, "标准档"), ("long", "长上下文档"), ("peak", "峰时档")):
+        old = (before.get(key) or {}) if key else before
+        new = (after.get(key) or {}) if key else after
+        for field, label in LABELS.items():
+            a, b = old.get(field), new.get(field)
+            if a != b:
+                changes.append({"band":band, "label":label, "from":a, "to":b})
+    return changes
+
+
 class RateBook:
     """Immutable evidence index for a ledger generation. Observations cover one calendar day."""
     def __init__(self, directory, current):
@@ -212,6 +230,7 @@ class RateBook:
         self.rules = historical_rates.schedules(seeds)
         self.days = {}
         self.conflicts = set()
+        intraday = {}
         for row in seeds.values():
             self.days[(row["model"],row["checked"])] = row
         root = Path(directory)
@@ -231,8 +250,35 @@ class RateBook:
                     key = model,row["checked"]
                     if row["checked"]==path.stem or key not in self.days:
                         self.days[key] = row
+            previous = document.get("intradayPrevious")
+            if isinstance(previous, dict):
+                for model, raw in previous.items():
+                    if model in seeds and isinstance(raw, dict) and raw.get("checked") == path.stem:
+                        old = _restore_row(raw, seeds[model], earliest="0001-01-01")
+                        if old and (model, path.stem) in self.conflicts:
+                            intraday[model, path.stem] = old
         for row in current:
             self.days[(row["model"],row["checked"])] = row
+        evidence = {}
+        for rule in self.rules:
+            evidence[rule["model"],rule["effectiveFrom"]] = rule
+            evidence[rule["model"],rule["effectiveTo"]] = rule
+        evidence.update(self.days)
+        self.dates = {}
+        self.changes = {}
+        previous = {}
+        for (model, day), row in sorted(evidence.items()):
+            self.dates.setdefault(model, []).append(day)
+            prior = previous.get(model)
+            if (model, day) in intraday:
+                prior = (day, intraday[model, day])
+            if prior:
+                prior_day, old = prior
+                items = _rate_changes(old, row)
+                if items:
+                    self.changes.setdefault(model, {})[day] = dict(observedOn=day, previousOn=prior_day, items=items)
+            previous[model] = (day, row)
+        self.change_dates = {model:list(changes) for model, changes in self.changes.items()}
         self.lookup = lru_cache(maxsize=8192)(self._lookup)
 
     def _lookup(self,model,day):
@@ -240,19 +286,32 @@ class RateBook:
         if latest is None:
             return None
         key = (model,day)
-        if key not in self.conflicts:
+        release, release_url = historical_rates.RELEASES.get(model, (None, None))
+        changed = self.change_dates.get(model, [])
+        i = bisect_right(changed, day)
+        details = dict(releasedOn=release, latestChange=self.changes[model][changed[i-1]] if i else None)
+        if release and day < release:
+            state, source = "prelaunch", "所选日期早于公开发布"
+        elif key in self.conflicts:
+            state, source = "conflict", "当日有多种费率"
+        else:
             snapshot = self.days.get(key)
             if snapshot:
                 return dict(snapshot,applicable=True,effectiveFrom=day,effectiveTo=day,
-                            evidenceUrl=snapshot["url"],priceSource="当日快照")
+                            evidenceUrl=snapshot["url"],priceSource="当日已核实",evidenceState="verified",**details)
             for row in self.rules:
                 if row["model"]==model and row["effectiveFrom"]<=day<=row["effectiveTo"]:
-                    return dict(row,applicable=True,evidenceUrl=row["url"],priceSource="历史公告")
-        return dict(latest,applicable=False,effectiveFrom=None,effectiveTo=None,
-                    evidenceUrl=latest["url"],priceSource="历史费率待核")
+                    return dict(row,applicable=True,evidenceUrl=row["url"],priceSource="官方公告覆盖",evidenceState="published",**details)
+            days = self.dates.get(model, [])
+            i = bisect_right(days, day)
+            state, source = ("reference", "仅有早期价格记录") if i else ("unavailable", "暂无历史记录")
+            details["lastObservedOn"] = days[i-1] if i else None
+        return {**latest, **dict.fromkeys(LABELS), **details, "checked":None, "long":None, "peak":None,
+                "applicable":False, "effectiveFrom":None, "effectiveTo":None, "evidenceState":state,
+                "evidenceUrl":release_url if state=="prelaunch" else latest["url"], "priceSource":source}
 
     def signature_rows(self):
-        return [self.rules,[row for _,row in sorted(self.days.items())],sorted(self.conflicts)]
+        return [self.rules,[row for _,row in sorted(self.days.items())],sorted(self.conflicts),historical_rates.RELEASES]
 
 
 def quote(event, catalog):
@@ -483,40 +542,50 @@ def _refresh_company(company, records, day):
     return changed, (f"{company}有{missing}条费率未确认" if missing else "")
 
 
-def refresh(data_dir):
+def refresh(data_dir, progress=None):
     """Refresh each vendor independently and persist an atomic last-good catalog."""
     directory = Path(data_dir)
     with LOCK:
         previous = catalog(directory)
         stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
         day = stamp[:10]
+        # An archived tier cannot establish the terms of today's vendor page.
+        schema = _seed()
         with ThreadPoolExecutor(max_workers=3) as pool:
-            tasks = [pool.submit(_refresh_company, company, [r for r in previous if r["company"] == company], day)
-                     for company in URLS]
-            updates, messages = {}, []
-            for task in tasks:
+            tasks = {pool.submit(_refresh_company, company, [r for r in schema if r["company"] == company], day): company
+                     for company in URLS}
+            updates, messages, failed = {}, [], []
+            for count, task in enumerate(as_completed(tasks), 1):
                 changed, problem = task.result()
                 updates.update(changed)
                 if problem:
                     messages.append(problem)
+                    failed.append(tasks[task])
+                if progress:
+                    progress(count, len(updates))
         rows = [updates.get(r["model"], r) for r in previous]
+        changed_models = [old["model"] for old in previous if old["model"] in updates
+                          and _rate_changes(old, updates[old["model"]])]
         message = f"已核实{len(updates)}/{len(rows)}条官方标准费率"
         if messages:
             message += "；" + "；".join(messages) + "。未核实项保留最近快照"
         outcome = {"checked": min(r["checked"] for r in rows), "attempted": stamp,
-                   "state": ("ok" if not messages else ("partial" if updates else "failed")), "message": message}
+                   "state": ("ok" if not messages else ("partial" if updates else "failed")), "message": message,
+                   "verifiedCount":len(updates), "totalModels":len(rows), "changedModels":changed_models,
+                   "failedSources":sorted(failed), "completedSources":len(URLS), "totalSources":len(URLS)}
         result = {"status": outcome, "catalog": rows}
         if updates:
             archive = directory / "price-history" / (day + ".json")
             archived = _read_json(archive,{})
             carried = archived.get("sameDayChanges") if isinstance(archived,dict) else None
             conflicts = {v for v in carried if isinstance(v,str)} if isinstance(carried,list) else set()
+            prior = archived.get("intradayPrevious") if isinstance(archived, dict) else None
+            intraday = dict(prior) if isinstance(prior, dict) else {}
             for row in previous:
                 replacement = updates.get(row["model"])
-                if row["checked"] == day and replacement and any(
-                    row.get(k) != replacement.get(k) for k in (*LABELS, "long", "peak")
-                ):
+                if row["checked"] == day and replacement and row["model"] in changed_models:
                     conflicts.add(row["model"])
-            _atomic_json(archive, dict(result,sameDayChanges=sorted(conflicts)))
+                    intraday[row["model"]] = row
+            _atomic_json(archive, dict(result,sameDayChanges=sorted(conflicts),intradayPrevious=intraday))
         _atomic_json(directory / "price-catalog.json", result)
         return outcome

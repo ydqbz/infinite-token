@@ -9,9 +9,22 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/support.css">
+  <link rel="stylesheet" href="/insights.css">
+  <link rel="stylesheet" href="/studio.css">
+  <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/panels.css">
+  <link rel="stylesheet" href="/pagination.css">
+  <link rel="stylesheet" href="/price-catalog.css">
+  <script src="/chart-path.js" defer></script>
+  <script src="/price-catalog.js" defer></script>
   <script src="/pages.js" defer></script>
   <script src="/controls.js" defer></script>
   <script src="/support.js" defer></script>
+  <script src="/habit-report.js" defer></script>
+  <script src="/quota-pace.js" defer></script>
+  <script src="/insights.js" defer></script>
+  <script src="/boost.js" defer></script>
+  <script src="/workbench.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -21,7 +34,7 @@
     <nav id="navigation" aria-label="主要导航"></nav>
     <div class="workspace" id="today-summary"></div>
     <button id="check-update" type="button" aria-haspopup="dialog" aria-label="检查软件更新">
-      <span class="icon" aria-hidden="true">&#xE895;</span><span>检查更新</span><small id="running-version"></small>
+      <span class="icon" aria-hidden="true">&#xE895;</span><span id="update-caption">检查更新</span><small id="running-version"></small>
     </button>
   </aside>
   <main id="main" tabindex="-1">
@@ -44,6 +57,11 @@
       <span>Infinite Token</span>
       <button id="close-update" type="button" class="close" aria-label="关闭更新窗口">×</button>
     </div>
+    <svg id="update-motion" viewBox="0 0 100 50" aria-hidden="true">
+      <path class="update-track" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
+      <path class="update-sweep" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
+      <path class="update-tick" pathLength="100" d="m34 25 11 11 22-23"/>
+    </svg>
     <h2 id="update-heading" tabindex="-1" autofocus>检查更新</h2>
     <p id="update-versions"></p>
     <p id="update-result" role="status"></p>
@@ -65,6 +83,19 @@
       <button id="retry-update" type="button" class="update-primary" hidden>重新检查</button>
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
+  </dialog>
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.4.2">
+    <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
+    <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
+    <dl class="change-list" tabindex="0" aria-label="更新内容">
+      <div><dt>Boost实时用量</dt><dd>Boost每秒检查日志，旧会话恢复写入后也能及时显示。曲线显示平滑速率，点选或悬停可看当秒入账的Token和模型。来源分批上报时，整批用量会在读到时入账。进入和退出Boost时显示无限环动画，运行期间两侧边灯同步呼吸。</dd></div>
+      <div><dt>订阅还能用多久</dt><dd>查看额度重置时间。数据充足时，Boost会按近期消耗速度估算剩余可用时间。</dd></div>
+      <div><dt>个人使用报告</dt><dd>按工具和模型筛选近7天或30天的习惯，与上一周期比较。也可以设置每周Token目标。</dd></div>
+      <div><dt>主题与侧栏</dt><dd>在迷你首页里预览日常和Boost配色，单项或全部恢复默认。拖窄侧栏仍可使用导航图标。</dd></div>
+      <div><dt>历史价格与试算</dt><dd>核对所选日期的价格依据和调价记录，刷新时可见进度。模型目录按厂商和系列筛选，每页10个。</dd></div>
+      <div><dt>会话、趋势与反馈</dt><dd>首页趋势图直接标出每天的用量，例如4.43亿或7.26千万。当天的Token和费用更新时，变化的数位会轻轻滚动。会话摘要每页10条，点击可展开。反馈页新增联系方式图标。</dd></div>
+    </dl>
+    <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
 </body>
