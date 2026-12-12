@@ -4,9 +4,16 @@ Infinite Token是一个Windows本地用量账本。它从开发工具留下的�
 
 [下载最新版Windows便携包](https://github.com/ydqbz/infinite-token/releases/latest) · [所有版本](https://github.com/ydqbz/infinite-token/releases)
 
-![Infinite Token首页，展示虚构的三个模型、每日费用趋势和工具用量占比](docs/preview.png)
+<a href="https://github.com/ydqbz/infinite-token/releases/download/v1.4.2/Infinite-Token-Promo-1080p.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/preview.png">
+    <img src="docs/promo.webp" alt="Infinite Token从模型用量排行切换到Boost实时曲线和剩余额度估算。点击下载有声宣传片。">
+  </picture>
+</a>
 
-*上图使用演示数据。*
+[下载有声宣传片（25.8秒，1080p，60帧/秒）](https://github.com/ydqbz/infinite-token/releases/download/v1.4.2/Infinite-Token-Promo-1080p.mp4) · [查看首页截图](docs/preview.png)
+
+*宣传片和截图均使用演示数据。*
 
 ## 第一次打开
 
