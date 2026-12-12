@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -17,6 +18,51 @@ internal sealed class LedgerWindow : Form
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    private const int DwmUseImmersiveDarkMode = 20;
+    private const int DwmCaptionColor = 35;
+    private const int DwmTextColor = 36;
+
+    private void ApplyTitleBar(Color background, Color foreground)
+    {
+        if (SystemInformation.HighContrast || IsDisposed || !IsHandleCreated) return;
+        int dark = foreground.GetBrightness() > .5f ? 1 : 0;
+        int caption = ColorTranslator.ToWin32(background);
+        int text = ColorTranslator.ToWin32(foreground);
+        try
+        {
+            DwmSetWindowAttribute(Handle, DwmUseImmersiveDarkMode, ref dark, sizeof(int));
+            // Older Windows builds can support the dark flag without custom colors.
+            if (DwmSetWindowAttribute(Handle, DwmCaptionColor, ref caption, sizeof(int)) < 0) return;
+            if (DwmSetWindowAttribute(Handle, DwmTextColor, ref text, sizeof(int)) < 0)
+            {
+                int systemDefault = -1;
+                DwmSetWindowAttribute(Handle, DwmCaptionColor, ref systemDefault, sizeof(int));
+            }
+        }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
+    }
+
+    private bool IsAppPage(string address)
+    {
+        // Hash navigation changes the active view without changing the document.
+        Uri source;
+        return Uri.TryCreate(address, UriKind.Absolute, out source) &&
+            source.GetLeftPart(UriPartial.Query) == endpoint.GetLeftPart(UriPartial.Query);
+    }
+
+    private void ReceiveTheme(object sender, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        if (!IsAppPage(args.Source) || !IsAppPage(browser.CoreWebView2.Source)) return;
+        string message;
+        try { message = args.TryGetWebMessageAsString(); }
+        catch (ArgumentException) { return; }
+        if (String.IsNullOrEmpty(message)) return;
+        Match theme = Regex.Match(message, @"\Acaption:(#[0-9a-fA-F]{6}):(#f5f3f0|#111214)\z");
+        if (!theme.Success) return;
+        ApplyTitleBar(ColorTranslator.FromHtml(theme.Groups[1].Value), ColorTranslator.FromHtml(theme.Groups[2].Value));
+    }
 
     private LedgerWindow(Uri endpoint, string profile, int parentPid)
     {
@@ -57,10 +103,10 @@ internal sealed class LedgerWindow : Form
     {
         try
         {
-            int dark = 1;
-            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            ApplyTitleBar(BackColor, Color.White);
             CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, profile);
             await browser.EnsureCoreWebView2Async(env);
+            browser.CoreWebView2.WebMessageReceived += ReceiveTheme;
             browser.CoreWebView2.NewWindowRequested += (s, e) => {
                 e.Handled = true;
                 if (e.IsUserInitiated) OpenOfficial(e.Uri);

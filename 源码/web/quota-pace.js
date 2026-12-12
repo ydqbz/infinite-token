@@ -1,25 +1,38 @@
 "use strict";
 
-// Token rates come from observed usage of the matching tool. All other units
-// use changes to the balance of this specific subscription window.
+// Duration estimates use actual Token samples or the window's measured rate.
+// The small, activity-based percentage hint is display-only.
 const QuotaPace = (() => {
   const maxAge = 900;
   let snapshot = null;
   const history = new Map();
+  const balances = new Map();
   let rates = new Map();
 
-  function observe(next) {
-    if (!next || snapshot?.started !== next.started || next.second < snapshot?.second)
+  function observe(next, reconnecting = false) {
+    if (!next && reconnecting) {
+      rates.clear();
+      return;
+    }
+    if (!next || snapshot?.started !== next.started || next.second < snapshot?.second) {
       history.clear();
+      balances.clear();
+    }
     snapshot = next || null;
     rates = new Map();
     if (!snapshot) return;
     const now = next.second;
     for (const second of history.keys()) if (second < now - maxAge) history.delete(second);
+    for (const [key, balance] of balances) {
+      if (balance.stamp < now - maxAge || (balance.reset != null && balance.reset <= now)) balances.delete(key);
+    }
     for (const p of next.points) {
       const totals = new Map();
-      for (const m of p.models) totals.set(m.source, (totals.get(m.source) || 0) + m.tokens);
-      history.set(p.second, totals);
+      for (const m of p.models) {
+        if (Number.isFinite(m.tokens) && m.tokens > 0)
+          totals.set(m.source, (totals.get(m.source) || 0) + m.tokens);
+      }
+      history.set(p.second, {totals, partial:p.partial || (p.second === now && next.partial)});
     }
     if (next.partial) return;
     // Missing samples are distinct from a recorded zero. Restart the speed
@@ -33,9 +46,59 @@ const QuotaPace = (() => {
     if (span < 10 || points.length-start < span*0.7) return;
     for (const source of next.sources) {
       let tokens = 0;
-      for (let i=start; i<points.length; i++) tokens += history.get(points[i].second).get(source) || 0;
+      for (let i=start; i<points.length; i++) tokens += history.get(points[i].second).totals.get(source) || 0;
       rates.set(source, {speed: tokens/span, span});
     }
+  }
+
+  function percent(row, now) {
+    const key = JSON.stringify([row.provider,row.window,row.origin]);
+    if (row.unit !== "%" || (row.resetAt != null && row.resetAt <= now)) {
+      balances.delete(key);
+      return null;
+    }
+    const actual = {value:row.remaining, basis:"snapshot"};
+    if (!snapshot?.sources.includes(row.provider) || row.remaining <= 0 ||
+        row.observedAt > now || now - row.observedAt > maxAge) {
+      balances.delete(key);
+      return actual;
+    }
+
+    // Many logs reissue the same whole percent for each response. Keep the
+    // estimate between those reports, but honor precise and manual updates.
+    let state = balances.get(key);
+    const repeated = row.origin === "local" && Number.isInteger(row.remaining) &&
+      row.observedAt > state?.stamp && row.observedAt - state.stamp <= maxAge;
+    if (!state || state.raw !== row.remaining || state.reset !== row.resetAt ||
+        (state.stamp !== row.observedAt && !repeated)) {
+      state = {raw:row.remaining, reset:row.resetAt, through:row.observedAt, reading:actual};
+      balances.set(key, state);
+    }
+    state.stamp = row.observedAt;
+
+    // A repeated 60 s response, another model in the same second, an idle
+    // second and a different tool never advance the estimate twice.
+    let active = 0, latest = state.through;
+    for (const [second, sample] of history) {
+      if (second > state.through && second <= now && second >= snapshot.started &&
+          !sample.partial && sample.totals.has(row.provider)) {
+        active++;
+        latest = Math.max(latest, second);
+      }
+    }
+    if (!active) return state.reading;
+    state.through = latest;
+    const measured = Number.isFinite(row.ratePerSecond) && row.ratePerSecond > 0;
+    // Token counts have no universal conversion to a subscription percentage.
+    // Without a rate, limit the visual hint and never infer exhaustion from it.
+    const delta = measured ? active * row.ratePerSecond : active / 100;
+    const floor = measured ? 0 : Math.max(Math.min(.01, row.remaining), row.remaining - .25);
+    const value = Math.max(floor, state.reading.value - delta);
+    if (value < state.reading.value) {
+      const basis = value.toFixed(2) === row.remaining.toFixed(2) ? "snapshot" : measured ? "rate" : "activity";
+      state.reading = {value, basis};
+    }
+    return state.reading;
   }
 
   function estimate(row, now) {
@@ -49,7 +112,7 @@ const QuotaPace = (() => {
       const rate = rates.get(row.provider);
       if (!rate || snapshot.second < now-5) return result("正在积累样本","等待同一工具的连续Token采样");
       speed = rate.speed;
-      for (const [second, totals] of history) {
+      for (const [second, {totals}] of history) {
         if (second > row.observedAt && second <= now) balance -= totals.get(row.provider) || 0;
       }
       note = "按快照余额及近"+rate.span+"秒本机"+row.provider+"用量估算";
@@ -73,5 +136,5 @@ const QuotaPace = (() => {
     if (days) return days+"天"+(hours?hours+"小时":"");
     return hours+"小时"+(mins?mins+"分":"");
   }
-  return {observe, estimate, duration};
+  return {observe, estimate, percent, duration};
 })();

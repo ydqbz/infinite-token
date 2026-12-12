@@ -39,34 +39,38 @@ function changeSummary(change) {
  return `<details class="rate-change"><summary><b>最近价格变化 · ${esc(change.observedOn)}</b><small>${esc(first.band)} · ${esc(first.label)}　${value(first.from,first.unit)} → ${value(first.to,first.unit)}${change.items.length>1?"　共"+change.items.length+"项":""}</small></summary><p>与${esc(change.previousOn)}的记录对比，费率单位为美元/百万Token。</p><ul>${lines}</ul></details>`;
 }
 
-function priceDetail(p,day) {
+function priceDetail(p,day,added) {
  const stateLabel=p.priceSource||(p.applicable?"当日有计价依据":"暂无历史记录");
  const notes={
+  unpriced:"尚未核实此型号的官方价格。用量已入账，暂不计入费用。",
   prelaunch:"所选日期早于此型号的公开发布日期。",
   unavailable:"本机没有覆盖所选日期的价格记录。",
   reference:"之前的记录未注明覆盖所选日期，暂无法据此计价。",
   conflict:"所选日期的价格依据存在冲突，待核实。"
  };
  const meta=[];
+ if(p.usedTokens>0)meta.push(["当日用量",fmt(p.usedTokens)+"Token"]);
  if(p.releasedOn)meta.push(["公开发布日期",p.releasedOn]);
  if(p.evidenceState==="reference"&&p.lastObservedOn)meta.push(["此前最近记录",p.lastObservedOn]);
  if(p.applicable&&p.checked)meta.push(["核价日期",p.checked]);
  if(p.applicable&&p.effectiveFrom)meta.push(["费率适用期",p.effectiveFrom+(p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?" 至 "+p.effectiveTo:"")]);
- const proof=link(p.evidenceUrl||p.url,"价格依据");
+ const proof=link(p.evidenceUrl||p.url,p.evidenceState==="unpriced"?"官方价格页":"价格依据");
  const terms=p.termsUrl&&p.termsUrl!==(p.evidenceUrl||p.url)?link(p.termsUrl,"计价条款"):"";
  return `<article class="panel panel-inner price-detail">
   <div class="price-identity">${vendorLogo(p.company)}<div><p class="subtext">${esc(p.company)} · ${esc(modelFamily(p))}</p><h2>${esc(p.model)}</h2></div></div>
-  <p class="price-day-state"><time>${esc(day)}</time><strong>${esc(stateLabel)}</strong></p>
+  <p class="price-day-state"><time>${esc(day)}</time><strong>${esc(stateLabel)}</strong>${added?'<span class="price-added">本次新增</span>':""}</p>
   ${p.applicable?priceTiers(p):`<p class="price-unavailable">${esc(notes[p.evidenceState]||notes.unavailable)}</p>`}
   ${meta.length?`<dl>${meta.map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`:""}
-  ${changeSummary(p.latestChange)}<p class="footnote">${proof} ${terms}</p></article>`;
+  ${changeSummary(p.latestChange)}${proof||terms?`<p class="footnote">${proof} ${terms}</p>`:""}</article>`;
 }
 
 const manualPriceRefresh={pending:false,status:null,error:"",requested:false};
-function refreshNotice(status) {
+function refreshNotice(status,pending=[],added=list(status.addedModels)) {
  const manual=manualPriceRefresh;
- if(!manual.requested&&!status.refreshing&&!status.attempted)return "";
+ const checked=manual.requested||status.refreshing||status.attempted||added.length;
+ if(!checked&&!pending.length)return "";
  const failed=list(status.failedSources),changed=list(status.changedModels);
+ const names=ids=>ids.slice(0,3).join("、")+(ids.length>3?`等${ids.length}个`:"");
  let title,body;
  if(manual.error){
   title="暂时无法确认核价结果";body=manual.error;
@@ -74,11 +78,16 @@ function refreshNotice(status) {
   title="正在刷新官方价格";
   body=status.totalSources?`已核查${status.completedSources||0}/${status.totalSources}个来源`:"正在连接官方价格来源…";
  }else{
-  title=failed.length||status.state==="partial"?"部分价格仍待核实":"价格核查完成";
+  title=failed.length||status.state==="partial"||status.verifiedCount<status.totalModels?"官方目录核价未全部完成":"官方目录核价完成";
   if(status.state==="failed"||status.verifiedCount===0&&failed.length)title="本次核价未成功";
-  const counts=status.totalModels?`已核实${status.verifiedCount||0}/${status.totalModels}个模型`:status.message;
-  const changes=changed.length?"价格有变化："+changed.join("、"):(status.verifiedCount>0?"已核实模型未发现价格变化":"");
-  body=[status.attempted?.slice(0,10),counts,changes,failed.length?"待重试："+failed.join("、"):""].filter(Boolean).join(" · ");
+  const counts=status.totalModels?`官方目录已核实${status.verifiedCount||0}/${status.totalModels}个模型`:status.message;
+  const changes=changed.length?"价格调整 "+names(changed):(!added.length&&!pending.length&&status.verifiedCount>0?"已核实模型未发现价格变化":"");
+  if(pending.length){
+   const missing=`当日有${pending.length}个模型的费率待核实`;
+   title=checked?title+"，"+missing:missing;
+  }
+  body=[status.attempted?"核查于"+status.attempted.slice(0,10):"",counts,added.length?"本次新增 "+names(added):"",changes,
+   pending.length?"当日待核实 "+names(pending.map(p=>p.model)):"",failed.length?"待重试 "+failed.join("、"):""].filter(Boolean).join(" · ");
  }
  const busy=manual.pending||status.refreshing;
  return `<div class="price-notice" role="status" data-busy="${!!busy}"><span class="price-indicator" aria-hidden="true"></span><div><strong>${esc(title)}</strong><small>${esc(body)}</small></div></div>`;
@@ -106,33 +115,53 @@ async function refreshPrices() {
  }
 }
 
+document.addEventListener("change",event=>{
+ if(event.target.id!=="price-scope")return;
+ panels.priceScope=event.target.value;
+ panels.priceModel="";
+ render();
+});
+
 function prices(d) {
- const rows=list(d.prices), companies=rows.map(r=>r.company);
- const companyRows=rows.filter(r=>!panels.vendor||r.company===panels.vendor);
- const query=panels.search.trim().toLowerCase();
- const filtered=companyRows.filter(r=>(!panels.family||modelFamily(r)===panels.family)&&r.model.toLowerCase().includes(query));
- const page=listPage("price-catalog",JSON.stringify([d.date,panels.vendor,panels.family,query]),filtered,"模型目录");
- const active=page.rows.find(p=>p.model===panels.priceModel)||page.rows[0];
- if(active)panels.priceModel=active.model;
  const manual=manualPriceRefresh;
  if(!manual.pending&&manual.status?.attempted&&d.priceStatus?.attempted>=manual.status.attempted)manual.status=null;
  const status=manual.pending?manual.status:(d.priceStatus?.refreshing?d.priceStatus:manual.status||d.priceStatus||{});
  const busy=manual.pending||status.refreshing;
  const retry=manual.error||list(status.failedSources).length||status.state==="failed";
- const toolbar=`<div class="price-tools"><select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部厂商")}</select>
-  <select id="price-family" aria-label="模型系列">${options(companyRows.map(modelFamily),panels.family,"全部系列")}</select>
+ const added=new Set(list(status.addedModels??d.priceStatus?.addedModels));
+ // Retain the original catalog order within equal usage and discovery ranks.
+ const rows=list(d.prices).slice().sort((a,b)=>(b.usedTokens||0)-(a.usedTokens||0)||added.has(b.model)-added.has(a.model));
+ const used=rows.filter(p=>p.usedTokens>0), pending=used.filter(p=>!p.applicable);
+ const scopes=[["","全部模型",rows],["used","当日使用",used],["pending","当日待核实",pending],["added","本次新增",rows.filter(p=>added.has(p.model))]];
+ const scope=scopes.find(([id,,items])=>id===panels.priceScope&&items.length)||scopes[0];
+ panels.priceScope=scope[0];
+ const companies=scope[2].map(r=>r.company);
+ if(!companies.includes(panels.vendor))panels.vendor="";
+ const companyRows=scope[2].filter(r=>!panels.vendor||r.company===panels.vendor);
+ const families=companyRows.map(modelFamily);
+ if(!families.includes(panels.family))panels.family="";
+ const query=panels.search.trim().toLowerCase();
+ const filtered=companyRows.filter(r=>(!panels.family||modelFamily(r)===panels.family)&&r.model.toLowerCase().includes(query));
+ const page=listPage("price-catalog",JSON.stringify([d.date,panels.priceScope,panels.vendor,panels.family,query]),filtered,"模型目录");
+ const active=page.rows.find(p=>p.model===panels.priceModel)||page.rows[0];
+ if(active)panels.priceModel=active.model;
+ const scopeOptions=scopes.map(([id,label,items])=>`<option value="${id}" ${id===panels.priceScope?"selected":""} ${items.length?"":"disabled"}>${label}（${items.length}）</option>`).join("");
+ const toolbar=`<div class="price-tools"><select id="price-scope" aria-label="模型范围">${scopeOptions}</select>
+  <select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部厂商")}</select>
+  <select id="price-family" aria-label="模型系列">${options(families,panels.family,"全部系列")}</select>
   <input type="search" id="price-search" placeholder="搜索模型" aria-label="搜索模型" value="${esc(panels.search)}">
   ${btn(busy?"正在核价…":retry?"重新刷新价格":"刷新官方价格",`data-action="refresh-prices" ${busy?"disabled":""}`,"tiny")}</div>`;
- const top=toolbar+refreshNotice(status);
+ const top=toolbar+refreshNotice(status,pending,[...added]);
  if(!active)return `<div class="stack pricing-page">${top}<div class="panel empty">没有匹配的模型。</div></div>`;
+ const rowState=p=>p.applicable?"可计价":p.evidenceState==="prelaunch"?"尚未发布":"待核实";
  const buttons=page.rows.map(p=>`<button type="button" data-price="${esc(p.model)}" class="price-row" aria-pressed="${p===active}">${vendorLogo(p.company)}
-  <span class="price-row-name"><b>${esc(p.model)}</b><small>${esc(p.company)} · ${esc(modelFamily(p))}</small></span>
-  <span class="price-row-status">${p.applicable?"可计价":p.evidenceState==="prelaunch"?"尚未发布":"待核价"}</span></button>`).join("");
- const choices=page.rows.map(p=>`<option value="${esc(p.model)}" ${p===active?"selected":""}>${esc(p.model)}</option>`).join("");
+  <span class="price-row-name"><b>${esc(p.model)}</b><small>${esc(p.company)} · ${p.usedTokens>0?"当日"+shortValue(p.usedTokens)+"Token":esc(modelFamily(p))}</small></span>
+  <span class="price-row-status">${added.has(p.model)?'<span class="price-added">新增</span>':""}${rowState(p)}</span></button>`).join("");
+ const choices=page.rows.map(p=>`<option value="${esc(p.model)}" ${p===active?"selected":""}>${esc(p.model)} · ${added.has(p.model)?"新增 · ":""}${rowState(p)}</option>`).join("");
  return `<div class="stack pricing-page">${top}<div class="price-layout"><section class="panel price-list" aria-label="模型目录">
    <div class="price-list-head"><h2>模型目录</h2><span>${filtered.length}个模型</span></div>
    <div class="price-options">${buttons}</div>
    <label class="price-picker" for="price-model">${vendorLogo(active.company)}<select id="price-model" aria-label="选择本页模型">${choices}</select></label>
    ${page.footer}</section>
-   <div class="estimate-stack">${priceDetail(active,d.date)}${active.applicable?estimatePanel(active,d.date):""}</div></div></div>`;
+   <div class="estimate-stack">${priceDetail(active,d.date,added.has(active.model))}${active.applicable?estimatePanel(active,d.date):""}</div></div></div>`;
 }

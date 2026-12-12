@@ -38,6 +38,9 @@ LOCK = threading.Lock()
 OPEN_FIELDS = ("input", "output", "cached", "write30", "write12h")
 CLAUDE_FIELDS = ("input", "write5", "write1h", "cached", "output")
 GOOGLE_FIELDS = ("input", "output", "cached")
+OPENAI_MODEL = re.compile(r"gpt-\d[a-z0-9]*(?:\.\d+)?(?:-[a-z0-9]+)*")
+OPENAI_DOCS = "https://developers.openai.com/api/docs/models/"
+OPENAI_STANDARD = "openai-standard-v1"
 
 
 def _seed():
@@ -69,6 +72,9 @@ def _seed():
         ("gpt-5.1", (1.25, 10, .125)), ("gpt-4o", (2.5, 10, 1.25)),
     ):
         add("OpenAI", model, OPEN_FIELDS[:3], values)
+    add("OpenAI", "gpt-6.3-astra", OPEN_FIELDS, (8, 40, .4, 10, 20),
+        threshold=272000, long=(16, 60, .8, 20, 40))
+    rows[-1].update(checked=historical_rates.ASTRA63_CHECKED, termsUrl=OPENAI_DOCS+"gpt-6.3-astra")
     for model, title, values in (
         ("claude-fable-5-2", "Claude Fable 5.2", (8, 10, 16, .20, 40)),
         ("claude-opus-5-5", "Claude Opus 5.5", (4, 5, 8, .20, 20)),
@@ -162,6 +168,25 @@ def _restore_row(row, seed, earliest=SNAPSHOT):
     return result
 
 
+def _openai_schema(model):
+    """Reconstruct trusted identity and links, never accept a URL from a cache or log."""
+    return dict(dict.fromkeys(LABELS), model=model, title=model, company="OpenAI",
+                url=URLS["OpenAI"], basis="标准API文本Token等值", discovered=OPENAI_STANDARD)
+
+
+def _restore_catalog_row(row, seeds, earliest=SNAPSHOT):
+    model = row.get("model") if isinstance(row, dict) else None
+    if not isinstance(model, str):
+        return None
+    schema = seeds.get(model)
+    if schema is None:
+        if (row.get("discovered") != OPENAI_STANDARD or len(model) > 100 or
+                not OPENAI_MODEL.fullmatch(model)):
+            return None
+        schema = _openai_schema(model)
+    return _restore_row(row, schema, earliest)
+
+
 def _load(data_dir):
     root = Path(data_dir)
     cache = root / "price-catalog.json"
@@ -174,23 +199,34 @@ def _load(data_dir):
         if isinstance(rows, list):
             for row in rows:
                 model = row.get("model") if isinstance(row, dict) else None
-                if isinstance(model, str) and model in seeds and model not in verified:
-                    valid = _restore_row(row, seeds[model])
+                if isinstance(model, str) and model not in verified:
+                    valid = _restore_catalog_row(row, seeds)
                     if valid is not None:
                         verified[model] = valid
 
+    # The history file is committed first. A crash before the catalog rename
+    # must not hide a newly discovered model behind yesterday's complete cache.
+    archives = sorted((root / "price-history").glob("????-??-??.json"), reverse=True)
+    latest = _read_json(archives[0], {}) if archives else {}
+    if not isinstance(latest, dict):
+        latest = {}
+    info = state.get("status") if isinstance(state, dict) else None
+    archived_info = latest.get("status")
+    if (isinstance(archived_info, dict) and isinstance(archived_info.get("attempted"), str)
+            and archived_info["attempted"][:10] == archives[0].stem
+            and (not isinstance(info, dict) or archived_info["attempted"] > str(info.get("attempted") or ""))):
+        restore(latest)
+        info = archived_info
     restore(state)
+    restore(latest)
     default = {"checked": SNAPSHOT, "attempted": None, "state": "bundled",
                "message": f"内置官方价目 · 核价日{SNAPSHOT}"}
-    info = state.get("status") if isinstance(state, dict) else None
-    if (len(verified) != len(seeds) or not isinstance(info, dict)
+    if (not seeds.keys() <= verified.keys() or not isinstance(info, dict)
+            or info.get("totalModels", len(verified)) != len(verified)
             or info.get("state") not in ("ok", "partial", "failed")
             or not isinstance(info.get("message"), str)
             or not isinstance(info.get("attempted"), str)):
-        archives = sorted((root / "price-history").glob("????-??-??.json"), reverse=True)
-        for archive in archives:
-            if len(verified) == len(seeds):
-                break
+        for archive in archives[1:]:
             restore(_read_json(archive, {}))
         info = default
         if cache.exists() or archives:
@@ -243,9 +279,7 @@ class RateBook:
                     self.conflicts.add((model,path.stem))
             for raw in document["catalog"]:
                 model = raw.get("model") if isinstance(raw,dict) else None
-                if not isinstance(model,str) or model not in seeds:
-                    continue
-                row = _restore_row(raw,seeds[model],earliest="0001-01-01")
+                row = _restore_catalog_row(raw,seeds,earliest="0001-01-01")
                 if row and row["checked"]<=path.stem:
                     key = model,row["checked"]
                     if row["checked"]==path.stem or key not in self.days:
@@ -253,8 +287,8 @@ class RateBook:
             previous = document.get("intradayPrevious")
             if isinstance(previous, dict):
                 for model, raw in previous.items():
-                    if model in seeds and isinstance(raw, dict) and raw.get("checked") == path.stem:
-                        old = _restore_row(raw, seeds[model], earliest="0001-01-01")
+                    if isinstance(raw, dict) and raw.get("model") == model and raw.get("checked") == path.stem:
+                        old = _restore_catalog_row(raw, seeds, earliest="0001-01-01")
                         if old and (model, path.stem) in self.conflicts:
                             intraday[model, path.stem] = old
         for row in current:
@@ -311,7 +345,8 @@ class RateBook:
                 "evidenceUrl":release_url if state=="prelaunch" else latest["url"], "priceSource":source}
 
     def signature_rows(self):
-        return [self.rules,[row for _,row in sorted(self.days.items())],sorted(self.conflicts),historical_rates.RELEASES]
+        return [self.rules,[row for _,row in sorted(self.days.items())],sorted(self.conflicts),
+                historical_rates.RELEASES, sorted(self.latest)]
 
 
 def quote(event, catalog):
@@ -424,25 +459,88 @@ def _table(text, heading, expected_header):
     return lines
 
 
-def _openai(text, row):
-    short_header = ("Model", "Input", "Output", "Cached input")
-    long_header = ("Model",) + tuple(f"{size} context {kind}" for size in ("Short", "Long")
-                                     for kind in ("input", "output", "cached input", "30m write", "12h write"))
-    header = long_header if row["threshold"] else short_header
-    lines = _table(text, "### Standard pricing data", header)
-    lines = lines[lines.index(header) + 2:]
-    for cells in lines:
-        if cells[0] == "Model":
-            break
-        if cells[0] not in (row["model"], row["model"] + " (<272K context length)"):
+OPENAI_SHORT = ("Model", "Input", "Output", "Cached input")
+OPENAI_LONG = ("Model",) + tuple(f"{size} context {kind}" for size in ("Short", "Long")
+                                 for kind in ("input", "output", "cached input", "30m write", "12h write"))
+
+
+def _openai_rows(text):
+    # The same ID occurs again in Fast, Batch, audio and other sections.
+    sections = re.split(r"(?m)^### Standard pricing data[ \t]*\r?$", text)
+    if len(sections) != 2:
+        return {}
+    section = re.split(r"(?m)^#{1,4} ", sections[1], maxsplit=1)[0]
+    rows = {}
+    header = None
+    for line in section.splitlines():
+        if not line.startswith("|"):
+            header = None
             continue
-        if len(cells) != len(header):
-            break
-        values = [_dollars(cell) for cell in cells[1:]]
-        if row["threshold"]:
-            return dict(zip(OPEN_FIELDS, values[:5])), dict(zip(OPEN_FIELDS, values[5:]))
-        return dict(zip(OPEN_FIELDS[:3], values)), None
-    raise ValueError("未识别标准价目行")
+        cells = tuple(x.strip() for x in line.strip().strip("|").split("|"))
+        if cells[0] == "Model":
+            header = cells if cells in (OPENAI_SHORT, OPENAI_LONG) else None
+            continue
+        if header is None:
+            continue
+        model = cells[0].removesuffix(" (<272K context length)")
+        if len(model) > 100 or not OPENAI_MODEL.fullmatch(model):
+            continue
+        if model in rows or len(cells) != len(header) or (header == OPENAI_SHORT and cells[0] != model):
+            rows[model] = None  # ambiguous or malformed
+        else:
+            rows[model] = cells
+    return {model: cells for model, cells in rows.items() if cells}
+
+
+def _openai(text, row):
+    cells = _openai_rows(text).get(row["model"])
+    if not cells or bool(row["threshold"]) != (len(cells) == len(OPENAI_LONG)):
+        raise ValueError("未识别标准价目行或档位发生变化")
+    values = [_dollars(cell) for cell in cells[1:]]
+    if row["threshold"]:
+        return dict(zip(OPEN_FIELDS, values[:5])), dict(zip(OPEN_FIELDS, values[5:]))
+    return dict(zip(OPEN_FIELDS[:3], values)), None
+
+
+def _openai_threshold(model):
+    # Called only for IDs read from the public Standard table, never from usage.
+    try:
+        terms = _fetch(OPENAI_DOCS + model)
+    except (OSError, ValueError, HTTPException):
+        return None
+    if f"Model ID: `{model}`" not in terms.splitlines():
+        return None
+    matches = re.findall(
+        r"^(?:- )?(?:Above |Prompts with (?:more than |>)\s*)([0-9,]+)(K?) input tokens"
+        r"(?:, long-context rates apply to the entire request"
+        r"| are priced at 2x input(?: and cache rates)? and 1\.5x output for the full request)\.",
+        terms, re.M | re.I)
+    thresholds = {int(n.replace(",", "")) * (1000 if k else 1) for n, k in matches
+                  if re.fullmatch(r"\d{1,9}|\d{1,3}(?:,\d{3}){1,2}", n)}
+    return thresholds.pop() if len(thresholds) == 1 and 0 not in thresholds else None
+
+
+def _discover_openai(document, records):
+    known = {r["model"] for r in records if not r.get("discovered")}
+    rows = _openai_rows(document)
+    candidates = {}
+    verify = []
+    for model, cells in rows.items():
+        if model in known:
+            continue
+        if len(cells) == len(OPENAI_LONG) and cells[0] == model:
+            verify.append(model)
+            continue
+        threshold = 272000 if len(cells) == len(OPENAI_LONG) else None
+        candidates[model] = dict(_openai_schema(model), threshold=threshold)
+    # Each new tiered row needs its own documented boundary. Bound concurrency,
+    # not the number of models that can ever be discovered.
+    if verify:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for model, threshold in zip(verify, pool.map(_openai_threshold, verify)):
+                if threshold:
+                    candidates[model] = dict(_openai_schema(model), threshold=threshold)
+    return candidates, len(rows.keys() - known - candidates.keys())
 
 
 def _anthropic(text, row):
@@ -521,6 +619,12 @@ def _refresh_company(company, records, day):
         document = _fetch(URLS[company])
     except (OSError, ValueError, HTTPException) as exc:
         return {}, f"{company}无法读取官网（{type(exc).__name__}）"
+    unresolved = 0
+    if company == "OpenAI":
+        discovered, unresolved = _discover_openai(document, records)
+        missing_ids = {r["model"] for r in records if r.get("discovered")} - _openai_rows(document).keys()
+        unresolved += len(missing_ids)
+        records = [r for r in records if not r.get("discovered")] + list(discovered.values())
     changed = {}
     for row in records:
         try:
@@ -538,7 +642,7 @@ def _refresh_company(company, records, day):
                 changed[row["model"]] = dict(row, **short, long=long, checked=day)
         except (ValueError, IndexError, KeyError):
             continue
-    missing = len(records) - len(changed)
+    missing = len(records) - len(changed) + unresolved
     return changed, (f"{company}有{missing}条费率未确认" if missing else "")
 
 
@@ -547,10 +651,13 @@ def refresh(data_dir, progress=None):
     directory = Path(data_dir)
     with LOCK:
         previous = catalog(directory)
+        cache = _read_json(directory / "price-catalog.json", {})
+        saved = cache.get("catalog") if isinstance(cache, dict) else None
         stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
         day = stamp[:10]
         # An archived tier cannot establish the terms of today's vendor page.
         schema = _seed()
+        schema.extend(r for r in previous if r.get("discovered"))
         with ThreadPoolExecutor(max_workers=3) as pool:
             tasks = {pool.submit(_refresh_company, company, [r for r in schema if r["company"] == company], day): company
                      for company in URLS}
@@ -563,7 +670,13 @@ def refresh(data_dir, progress=None):
                     failed.append(tasks[task])
                 if progress:
                     progress(count, len(updates))
-        rows = [updates.get(r["model"], r) for r in previous]
+        known = {r["model"] for r in previous}
+        additions = sorted(updates.keys() - known)
+        rows = [updates.get(r["model"], r) for r in previous] + [updates[m] for m in additions]
+        if isinstance(saved, list) and saved:
+            # Also report new bundled models on the first refresh after an upgrade.
+            old_ids = {r.get("model") for r in saved if isinstance(r,dict) and isinstance(r.get("model"),str)}
+            additions = [r["model"] for r in rows if r["model"] in updates and r["model"] not in old_ids]
         changed_models = [old["model"] for old in previous if old["model"] in updates
                           and _rate_changes(old, updates[old["model"]])]
         message = f"已核实{len(updates)}/{len(rows)}条官方标准费率"
@@ -572,6 +685,7 @@ def refresh(data_dir, progress=None):
         outcome = {"checked": min(r["checked"] for r in rows), "attempted": stamp,
                    "state": ("ok" if not messages else ("partial" if updates else "failed")), "message": message,
                    "verifiedCount":len(updates), "totalModels":len(rows), "changedModels":changed_models,
+                   "addedModels":additions,
                    "failedSources":sorted(failed), "completedSources":len(URLS), "totalSources":len(URLS)}
         result = {"status": outcome, "catalog": rows}
         if updates:

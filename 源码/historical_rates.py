@@ -4,6 +4,8 @@ from datetime import date, datetime, timezone
 CHANGELOG = "https://developers.openai.com/api/docs/changelog"
 GPT56 = "https://openai.com/index/gpt-5-6/"
 GPT62 = "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+GPT63 = "https://openai.com/index/introducing-gpt-6-3-astra/"
+ASTRA63_CHECKED = "2026-12-12"
 GPT6 = "https://openai.com/index/gpt-6-astra/"
 GPT55 = "https://openai.com/index/introducing-gpt-5-5/"
 CLAUDE_1M = "https://claude.com/resources/articles/1m-context-ga"
@@ -13,6 +15,7 @@ DS_PRICES = "https://api-docs.deepseek.com/quick_start/pricing/"
 AUDITED_THROUGH = "2026-12-09"
 # Public API launch confirmed by the November 17 entries in the OpenAI API changelog.
 RELEASES = {model: ("2026-11-17", CHANGELOG) for model in ("gpt-6.2-astra", "gpt-6.2-sol")}
+RELEASES["gpt-6.3-astra"] = ("2026-12-11", CHANGELOG)
 
 
 def schedules(seeds):
@@ -43,6 +46,11 @@ def schedules(seeds):
                 termsUrl="https://developers.openai.com/api/docs/models/"+model)
 
     end = AUDITED_THROUGH
+    # This launch post covers just Astra 6.3. Do not extend the other schedules.
+    add("gpt-6.3-astra", RELEASES["gpt-6.3-astra"][0], ASTRA63_CHECKED, GPT63,
+        dict(input=8, cached=.4, output=40, write30=10, write12h=20),
+        dict(input=16, cached=.8, output=60, write30=20, write12h=40),
+        checked=ASTRA63_CHECKED, termsUrl="https://developers.openai.com/api/docs/models/gpt-6.3-astra")
     openai("gpt-6.2-sol","2026-11-17",end,GPT62,2,.1,10)
     openai("gpt-6.2-astra","2026-11-17",end,GPT62,8,.4,40)
     openai("gpt-6.1-sol","2026-09-29",end,CHANGELOG,2,.1,10)

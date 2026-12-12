@@ -1,8 +1,10 @@
 """Read recorded quota snapshots and compute opt-in aggregate usage patterns."""
 import datetime as dt
+import hashlib
 import json
 import math
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -11,6 +13,8 @@ from ledger import ZONE
 
 TAIL_BYTES = 768 * 1024
 CACHE_SECONDS = 20
+RECENT_FILES = 32
+MAX_RETAINED = 64
 BASE_PROVIDERS = ("Codex", "Claude Code", "Antigravity", "TRAE CN")
 RATE_LOOKBACK = 3600
 MAX_SAMPLE_GAP = 900
@@ -27,7 +31,7 @@ def timestamp(value):
 
 
 def number(value, upper=1e15):
-    return type(value) in (float, int) and math.isfinite(value) and 0 <= value <= upper
+    return type(value) in (float, int) and 0 <= value <= upper and math.isfinite(value)
 
 
 def short_text(value, maximum):
@@ -132,20 +136,38 @@ def tail_snapshot(path, source):
     return [merge_window(rows) for rows in found.values()]
 
 
+def file_key(source, path):
+    # A cache entry can only match a path discovered independently by the scanner.
+    return source, hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()
+
+
+def sample_history(row, cap):
+    samples = row.get("_samples")
+    return [(s[0], s[1]) for s in samples[-124:] if isinstance(s, list) and len(s) == 2
+            and number(s[0]) and number(s[1], cap)] if isinstance(samples, list) else []
+
+
 class Insights:
     def __init__(self, ledger, preferences):
         self.ledger = ledger
         self.preferences = preferences
         self.manual = ledger.directory / "quota-snapshots.json"
+        self.local_cache = ledger.directory / "quota-log-cache.json"
         self.lock = threading.Lock()
         self._last_check = -math.inf
+        self._checked_at = None
+        self._warning = ""
+        self._retained = self._read_cache()
         self._files = {}
-        self._observed = []
+        self._observed = [public_window(r) for _, rows in self._retained.values() for r in rows]
+        self._manual = []
         self._habits = None
 
     def _manual_rows(self):
         try:
             records = json.loads(self.manual.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError
             rows = []
             for r in records:
                 if not (isinstance(r, dict) and short_text(r.get("provider"), 60)
@@ -155,13 +177,13 @@ class Insights:
                 stamp, reset = timestamp(r.get("observedAt")), timestamp(r.get("resetAt"))
                 if stamp is None or not number(r.get("remaining"), cap) or (r.get("resetAt") is not None and reset is None):
                     continue
-                samples = r.get("_samples", [])
-                valid = [(s[0], s[1]) for s in samples[-124:] if isinstance(s, list) and len(s) == 2
-                         and number(s[0]) and number(s[1], cap)] if isinstance(samples, list) else []
+                valid = sample_history(r, cap)
                 rows.append(merge_window([{**r, "observedAt": stamp, "resetAt": reset, "_samples": valid}]))
             return rows
-        except (OSError, ValueError, TypeError):
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise ValueError("手动额度记录读取失败。") from exc
 
     def save_quota(self, body):
         provider, label = body.get("provider"), body.get("window")
@@ -191,42 +213,105 @@ class Insights:
             temp.replace(self.manual)
         return self.quotas()
 
+    def _read_cache(self):
+        try:
+            records = json.loads(self.local_cache.read_text(encoding="utf-8"))
+            result = {}
+            for item in records[:MAX_RETAINED]:
+                source, digest, signature = item["source"], item["key"], item["signature"]
+                if (source not in ("Codex", "Claude Code") or not isinstance(digest, str)
+                        or len(digest) != 64 or len(signature) != 3 or not all(type(n) is int for n in signature)):
+                    continue
+                rows = []
+                for r in item["rows"][:MAX_RETAINED]:
+                    stamp, reset = timestamp(r["observedAt"]), timestamp(r["resetAt"])
+                    if (stamp is None or (r["resetAt"] is not None and reset is None)
+                            or not short_text(r["window"], 120) or not number(r["remaining"], 100)):
+                        continue
+                    row = dict(provider=source, window=r["window"], unit="%", remaining=r["remaining"],
+                               resetAt=reset, observedAt=stamp, origin="local", _samples=sample_history(r, 100))
+                    rows.append(merge_window([row]))
+                if rows:
+                    result[source, digest] = tuple(signature), rows
+            return result
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return {}
+
+    def _retain(self, owners):
+        # Keep one owner per window even if newer sessions carry no quota data.
+        retained = {}
+        for key, row in sorted(owners, key=lambda pair: pair[1]["observedAt"], reverse=True)[:MAX_RETAINED]:
+            retained.setdefault(key, (self._files[key][0], []))[1].append(row)
+        if retained == self._retained:
+            return
+        records = [dict(source=source, key=digest, signature=signature, rows=rows)
+                   for (source, digest), (signature, rows) in retained.items()]
+        temp = self.local_cache.with_suffix(".tmp")
+        temp.write_text(json.dumps(records, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        temp.replace(self.local_cache)
+        self._retained = retained
+
     def _paths(self):
+        paths = {"Codex": [], "Claude Code": []}
         with self.ledger.db() as db:
-            paths = {source: [Path(r[0]) for r in db.execute("""
-                SELECT path FROM files WHERE source=? AND present=1 AND path LIKE '%.jsonl'
-                ORDER BY CAST(substr(mtime,instr(mtime,':')+1) AS INTEGER) DESC LIMIT 8
-                """, (source,))] for source in ("Codex", "Claude Code")}
+            for source, found in paths.items():
+                pending = {key for key in self._retained if key[0] == source}
+                for (name,) in db.execute("""
+                    SELECT path FROM files WHERE source=? AND present=1 AND path LIKE '%.jsonl'
+                    ORDER BY CAST(substr(mtime,instr(mtime,':')+1) AS INTEGER) DESC
+                    """, (source,)):
+                    key = file_key(source, name)
+                    if len(found) < RECENT_FILES or key in pending:
+                        found.append(Path(name))
+                    pending.discard(key)
+                    if len(found) >= RECENT_FILES and not pending:
+                        break
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         now = dt.datetime.now(dt.timezone.utc)
         for day in {now.date(), now.astimezone(ZONE).date()}:
             paths["Codex"].extend((codex_home / "sessions" / day.strftime("%Y/%m/%d")).glob("*.jsonl"))
         return paths
 
-    def _check_files(self):
+    def _check_files(self, force=False):
         fresh = {}
+        failed = set()
         for source, paths in self._paths().items():
             candidates = []
             for path in set(paths):
+                key = file_key(source, path)
                 try:
                     stat = path.stat()
                     candidates.append((stat.st_mtime_ns, stat.st_size, path, stat.st_ino))
-                except OSError:
+                except FileNotFoundError:
                     continue
-            for mtime, size, path, inode in sorted(candidates, reverse=True)[:8]:
-                key = source, path
+                except OSError:
+                    failed.add(source)
+                    cached = self._files.get(key) or self._retained.get(key)
+                    if cached:
+                        fresh[key] = cached
+            for index, (mtime, size, path, inode) in enumerate(sorted(candidates, reverse=True)):
+                key = file_key(source, path)
+                if index >= RECENT_FILES and key not in self._retained:
+                    continue
                 signature = inode, size, mtime
                 cached = self._files.get(key)
-                if cached and cached[0] == signature:
+                if not force and cached and cached[0] == signature:
                     fresh[key] = cached
                     continue
+                # The disk cache has only the newest owner of each window. Re-read
+                # all visible windows once per process, and on an explicit refresh.
+                cached = cached or self._retained.get(key)
                 try:
                     rows = tail_snapshot(path, source)
                 except OSError:
+                    failed.add(source)
+                    if cached:
+                        fresh[key] = cached
                     continue
                 windows = {}
                 # An append may move the last valid observation outside the bounded tail.
-                if cached and inode == cached[0][0] and size > cached[0][1]:
+                if cached and inode == cached[0][0] and (size > cached[0][1] or
+                                                         (size > TAIL_BYTES and signature == cached[0])):
                     windows.update((row["window"], row) for row in cached[1])
                 for row in rows:
                     prior = windows.get(row["window"])
@@ -234,21 +319,38 @@ class Insights:
                 fresh[key] = signature, list(windows.values())
         self._files = fresh
         observed = {}
-        for _, rows in fresh.values():
+        owners = {}
+        for owner, (_, rows) in fresh.items():
             for row in rows:
                 key = (row["provider"], row["window"])
                 observed.setdefault(key, []).append(row)
+                if key not in owners or row["observedAt"] > owners[key][1]["observedAt"]:
+                    owners[key] = owner, row
         self._observed = [public_window(merge_window(rows)) for rows in observed.values()]
-        self._last_check = time.monotonic()
+        self._warning = "、".join(sorted(failed)) + "部分日志读取失败。" if failed else ""
+        if not failed:
+            self._checked_at = time.time()
+        try:
+            self._retain(owners.values())
+        except OSError:
+            self._warning += "额度缓存未能写入。"
 
-    def quotas(self):
+    def quotas(self, force=False):
         with self.lock:
-            if time.monotonic() - self._last_check >= CACHE_SECONDS:
-                self._check_files()
-            manual = self._manual_rows()
-            records = [public_window(dict(r, origin="manual")) for r in manual] + self._observed
-        return dict(providers=list(dict.fromkeys([*BASE_PROVIDERS, *(r["provider"] for r in records)])),
-                    windows=records, checked=time.time())
+            if force or time.monotonic() - self._last_check >= CACHE_SECONDS:
+                try:
+                    self._check_files(force)
+                except (OSError, sqlite3.Error):
+                    self._warning = "额度日志读取失败。"
+                self._last_check = time.monotonic()
+            warning = self._warning
+            try:
+                self._manual = self._manual_rows()
+            except ValueError as exc:
+                warning += str(exc)
+            records = [public_window(dict(r, origin="manual")) for r in self._manual] + self._observed
+            return dict(providers=list(dict.fromkeys([*BASE_PROVIDERS, *(r["provider"] for r in records)])),
+                        windows=records, checked=self._checked_at, warning=warning)
 
     def habits(self, day=None, days=7, source="", model=""):
         if self.preferences.get().get("habitsEnabled") is False:

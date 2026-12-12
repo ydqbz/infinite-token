@@ -25,7 +25,7 @@ from preferences import Preferences
 from updates import UpdateManager
 from install_update import cleanup_finished, start_install
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -79,9 +79,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/preferences":
                 return self.result(self.server.preferences.get())
             if path == "/api/live":
-                return self.result(self.server.live.sample(query.get("monitor", [None])[0]))
+                after = int(query["after"][0]) if "after" in query else None
+                return self.result(self.server.live.sample(query.get("monitor", [None])[0], after=after))
             if path == "/api/quotas":
-                return self.result(self.server.insights.quotas())
+                return self.result(self.server.insights.quotas(force=query.get("refresh") == ["1"]))
             if path == "/api/habits":
                 day = dt.date.fromisoformat(query.get("date", [dt.datetime.now(ZONE).date().isoformat()])[0])
                 return self.result(self.server.insights.habits(day.isoformat(), int(query.get("days", ["7"])[0]),
@@ -97,15 +98,7 @@ class Handler(BaseHTTPRequestHandler):
                     days = min(366,max(1,int(query.get("days",["7"])[0])))
                     if path == "/api/flow":
                         return self.result(self.server.flow.read(day,days))
-                    data = self.server.ledger.data(day,days)
-                    if day == data["today"]:
-                        data["todayTotals"] = data["totals"]
-                    else:
-                        with self.server.ledger.db() as db:
-                            data["todayTotals"] = dict(db.execute("""SELECT COALESCE(SUM(tokens),0) AS tokens,
-                                COALESCE(SUM(CASE WHEN cost IS NOT NULL THEN tokens ELSE 0 END),0) AS pricedTokens,
-                                COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events WHERE day=?""",(data["today"],)).fetchone())
-                    return self.result(data)
+                    return self.result(self.server.ledger.data(day, days, trend_end=query.get("trendEnd",[None])[0]))
                 return self.result(self.server.ledger.receipt(day,query.get("model",[None])[0],
                     query.get("source",[None])[0],query.get("period",["day"])[0],query.get("company",[None])[0]))
             if path == "/lifecycle.js":
@@ -254,6 +247,7 @@ def needs_refresh(ledger):
 
 def maintain(server,standalone,auto_prices):
     last_scan = last_price = time.monotonic()
+    last_discovery = float("-inf")
     while not server.stopping.wait(5):
         moment = time.monotonic()
         if server.preparing_install.is_set():
@@ -265,9 +259,12 @@ def maintain(server,standalone,auto_prices):
         if moment-last_scan >= server.preferences.scan_seconds():
             server.ledger.request_scan()
             last_scan = moment
-        if auto_prices and moment-last_price >= 300:
-            if needs_refresh(server.ledger):
+        discover = (auto_prices and server.ledger.new_model_check.is_set()
+                    and not server.ledger.price_busy and moment-last_discovery >= 300)
+        if auto_prices and (discover or moment-last_price >= 300):
+            if discover or needs_refresh(server.ledger):
                 server.ledger.refresh_prices()
+                last_discovery = moment
             last_price = moment
 
 
@@ -377,6 +374,7 @@ def main():
             pass
         finally:
             server.stopping.set()
+            server.live.shutdown()
             descriptor.unlink(missing_ok=True)
 
 

@@ -23,6 +23,10 @@ HOT_AGE = 300
 BASELINE_BYTES = 512 * 1024
 MAX_LINE = 2 * 1024 * 1024
 POLL_BUDGET = 8 * 1024 * 1024
+# A new Codex fork can include megabytes of copied context ahead of its
+# first usage record. Bound the extra I/O separately from metering data.
+SKIP_BUDGET = 32 * 1024 * 1024
+FILE_SKIP_LIMIT = 16 * 1024 * 1024
 READ_CHUNK = 128 * 1024
 SEEN_LIMIT = 32768
 
@@ -104,7 +108,7 @@ class CodexState:
                     self.legacy.remove(candidate)
                     break
             if not alias:
-                self.pending.append((uid, raw, p.get("thread_token_usage")))
+                self.pending.append((uid, raw, p.get("thread_token_usage"), turn))
             return event, alias
 
         if kind != "event_msg" or p.get("type") != "token_count":
@@ -124,7 +128,8 @@ class CodexState:
             delta = adapters._snapshot_delta(cumulative, previous)
         else:
             cumulative = {}
-        recent = list(self.pending)
+        recent = [(key, usage, total) for key, usage, total, turn in self.pending
+                  if not turn or not self.turn or turn == self.turn]
         self.pending.clear()
         if not single:
             # A log may start mid-conversation. The first cumulative snapshot
@@ -343,14 +348,14 @@ class LiveUsage:
         stream.seek(offset-1)
         return stream.read(1) == b"\n"
 
-    def _tail(self, key, bucket, budget):
+    def _tail(self, key, bucket, budget, skip_budget):
         cursor = self.files[key]
         stat = cursor.path.stat()
         identity = (stat.st_dev, stat.st_ino)
         if cursor.identity != identity or stat.st_size < cursor.offset:
             cursor = self.files[key] = Cursor(*key, stat, 0)
         if stat.st_size == cursor.offset and stat.st_mtime_ns == cursor.mtime_ns:
-            return 0
+            return 0, 0
         with cursor.path.open('rb') as stream:
             if cursor.anchor:
                 stream.seek(cursor.offset-len(cursor.anchor))
@@ -360,9 +365,12 @@ class LiveUsage:
                 self._prime(cursor, stream)
             cursor.mtime_ns = stat.st_mtime_ns
             stream.seek(cursor.offset)
-            read = 0
-            while read < budget:
-                block = stream.readline(min(budget-read, READ_CHUNK))
+            read = skipped = 0
+            while read - skipped < budget:
+                remaining = budget - (read - skipped)
+                if cursor.discard and cursor.codex:
+                    remaining += skip_budget - skipped
+                block = stream.readline(min(remaining, READ_CHUNK))
                 if not block:
                     break
                 read += len(block)
@@ -376,6 +384,8 @@ class LiveUsage:
                         cursor.discard = True
                     else:
                         cursor.line.extend(block)
+                if cursor.discard and cursor.codex:
+                    skipped += min(len(block), skip_budget - skipped)
                 if block.endswith(b"\n"):
                     if not cursor.discard:
                         self._consume(cursor, cursor.line, bucket)
@@ -387,7 +397,7 @@ class LiveUsage:
                 self.partial = True
             else:
                 cursor.baselined = True
-            return read
+            return read - skipped, skipped
 
     def sample(self):
         with self.lock:
@@ -406,6 +416,7 @@ class LiveUsage:
             second = int(now)
             observation = self.history.setdefault(second, {"usage": {}, "partial": False})
             budget = POLL_BUDGET
+            skip_budget = SKIP_BUDGET
             if not first:
                 paths = sorted(self.hot)
                 start = self.rotation % len(paths) if paths else 0
@@ -415,7 +426,10 @@ class LiveUsage:
                         self.partial = True
                         break
                     try:
-                        budget -= self._tail(key, observation["usage"], min(2*1024*1024,budget))
+                        consumed, skipped = self._tail(key, observation["usage"],
+                            min(MAX_LINE, budget), min(FILE_SKIP_LIMIT, skip_budget))
+                        budget -= consumed
+                        skip_budget -= skipped
                     except (FileNotFoundError, NotADirectoryError):
                         self.hot.discard(key)
                     except OSError:
@@ -439,12 +453,14 @@ class LiveMonitors:
     """Separate append cursors for windows that enable Boost at different times."""
     MAX_CLIENTS = 8
     IDLE_TTL = 30
+    STREAM_TIMEOUT = 10
 
     def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic):
         self.directory = directory
         self.roots, self.clock, self.mono = roots, clock, monotonic
-        self.lock = threading.Lock()
+        self.condition = threading.Condition()
         self.clients = {}
+        self.frames = {}
         # Late GETs from a closed subscription must not allocate another reader.
         self.closed = OrderedDict()
 
@@ -462,9 +478,35 @@ class LiveMonitors:
         while self.closed and now-next(iter(self.closed.values())) >= self.IDLE_TTL:
             self.closed.popitem(last=False)
 
-    def sample(self, client_id=None):
+    def _run(self, key, monitor):
+        """Sample at wall-clock seconds even when WebView is briefly busy."""
+        try:
+            while True:
+                with self.condition:
+                    current = self.clients.get(key)
+                    if (not current or current[1] is not monitor
+                            or self.mono() - current[0] >= self.STREAM_TIMEOUT):
+                        return
+                frame = monitor.sample()
+                with self.condition:
+                    if monitor not in self.frames:
+                        return
+                    self.frames[monitor] = frame
+                    self.condition.notify_all()
+                    # Skip elapsed deadlines instead of replaying empty seconds.
+                    delay = max(.02, frame["second"] + 1.05 - self.clock())
+                    self.condition.wait_for(lambda: monitor not in self.frames, min(1.05, delay))
+        finally:
+            with self.condition:
+                self.frames.pop(monitor, None)
+                current = self.clients.get(key)
+                if current and current[1] is monitor:
+                    del self.clients[key]
+                self.condition.notify_all()
+
+    def sample(self, client_id=None, *, after=None):
         key = self._id(client_id)
-        with self.lock:
+        with self.condition:
             now = self.mono()
             self._expire(now)
             if key in self.closed:
@@ -477,17 +519,40 @@ class LiveMonitors:
             else:
                 monitor = current[1]
             self.clients[key] = (now, monitor)
+            if after is not None:
+                if monitor not in self.frames:
+                    self.frames[monitor] = None
+                    threading.Thread(target=self._run, args=(key, monitor), daemon=True).start()
+                def ready():
+                    if monitor not in self.frames:
+                        return True
+                    frame = self.frames[monitor]
+                    return frame is not None and frame["second"] != after
+                if not self.condition.wait_for(ready, timeout=4):
+                    raise TimeoutError("等待实时采样超时")
+                if monitor not in self.frames:
+                    raise ValueError("此实时监控订阅已结束")
+                return self.frames[monitor]
         return monitor.sample()
 
     def stop(self, client_id=None):
         key = self._id(client_id)
-        with self.lock:
+        with self.condition:
             now = self.mono()
             self._expire(now)
-            self.clients.pop(key, None)
+            current = self.clients.pop(key, None)
+            if current:
+                self.frames.pop(current[1], None)
+                self.condition.notify_all()
             if key != "legacy":
                 self.closed[key] = now
                 self.closed.move_to_end(key)
                 if len(self.closed) > self.MAX_CLIENTS*8:
                     self.closed.popitem(last=False)
         return {"stopped": True}
+
+    def shutdown(self):
+        with self.condition:
+            self.clients.clear()
+            self.frames.clear()
+            self.condition.notify_all()

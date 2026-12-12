@@ -16,11 +16,16 @@ const fmt = value => number.format(Number(value)||0);
 const usd = value => (value>0 && value<.01) ? "<$0.01" : money.format(Number(value)||0);
 const covered = r => Number(r?.pricedTokens)>0;
 const amount = r => covered(r) ? usd(r.cost) : "待计价";
-function coverage(r){
-  if(!(r.tokens>0&&r.pricedTokens<r.tokens))return "";
+function coverageRate(r){
+  if(!(r.tokens>0))return "";
+  if(r.pricedTokens===r.tokens)return "100%";
   const pct=r.pricedTokens/r.tokens*100;
   const display=pct>0&&pct<.1?"<0.1":pct>99.9?">99.9":String(+pct.toFixed(1));
-  return `计价覆盖${display}%（${fmt(r.pricedTokens)}/${fmt(r.tokens)}Token）`;
+  return display+"%";
+}
+function coverage(r){
+  if(!(r.tokens>0&&r.pricedTokens<r.tokens))return "";
+  return `计价覆盖${coverageRate(r)}（${fmt(r.pricedTokens)}/${fmt(r.tokens)}Token）`;
 }
 const partial = r => covered(r)&&r.pricedTokens<r.tokens;
 const btn = (label,attrs,cls="link-btn") => `<button class="${cls}" ${attrs}>${esc(label)}</button>`;
@@ -93,7 +98,10 @@ async function load(){
   clearTimeout(timer);
   const version=++state.version;
   const args=new URLSearchParams({days:String(state.days)});
-  if(!state.followToday)args.set("date",state.date);
+  if(!state.followToday){
+    args.set("date",state.date);
+    if(state.windowEnd && state.windowEnd!==state.date)args.set("trendEnd",state.windowEnd);
+  }
   if(state.data&&state.data.date!==state.date){
     $("content").inert=true;
     $("content").setAttribute("aria-busy","true");
@@ -104,11 +112,7 @@ async function load(){
     if(version!==state.version)return;
     state.data=d;
     if(state.followToday)state.windowEnd=d.date;
-    if(state.windowEnd===d.date||!state.trend.length)state.trend=list(d.trend);
-    else {
-      const updatedDays=new Map(list(d.trend).map(row=>[row.date,row]));
-      state.trend=state.trend.map(row=>updatedDays.get(row.date)||row);
-    }
+    state.trend=list(d.trend);
     state.date=d.date;
     $("date").value=d.date;
     $("date").max=d.today||localDate();
@@ -296,11 +300,11 @@ function receiptEvidence(row,index,scope){
  }).join("");
  return `<details class="receipt-evidence" data-evidence-key="${esc(scope)}" ${proofs.length===1?"open":""}><summary>计价依据（${proofs.length}条）</summary>${html}${page.footer}</details>`;
 }
-async function receipt(model="",source="",company=""){
+async function receipt(model="",source="",company="",date=state.date){
   const period=state.view==="models"?state.period:"day";
   const id=++state.receiptVersion;
   drawer("费用收据",'<div class="empty">正在读取用量和价格…</div>');
-  const q=new URLSearchParams({date:state.date});if(model)q.set("model",model);if(source)q.set("source",source);if(company)q.set("company",company);if(period==="all")q.set("period","all");
+  const q=new URLSearchParams({date});if(model)q.set("model",model);if(source)q.set("source",source);if(company)q.set("company",company);if(period==="all")q.set("period","all");
   try{
     const data=await get(`/api/receipt?${q}`);if(id!==state.receiptVersion||!$("drawer").open)return;
     const records=list(data.rows).filter(r=>!company||r.company===company);
@@ -313,7 +317,7 @@ async function receipt(model="",source="",company=""){
     }).join("");
       return `<p class="subtext">${esc(data.date)} · API等值费用（USD）</p><div class="receipt-list">${rows||'<div class="empty">该范围暂无用量记录。</div>'}</div>${page.footer}`;
     });
-  }catch(error){if(id===state.receiptVersion&&$("drawer").open)drawer("费用收据",`<div class="empty">读取失败。${esc(error.message)} ${btn("重试",`data-receipt-model="${esc(model)}" data-source="${esc(source)}" data-company="${esc(company)}"`,"tiny")}</div>`);}
+  }catch(error){if(id===state.receiptVersion&&$("drawer").open)drawer("费用收据",`<div class="empty">读取失败。${esc(error.message)} ${btn("重试",`data-receipt-model="${esc(model)}" data-receipt-date="${esc(date)}" data-source="${esc(source)}" data-company="${esc(company)}"`,"tiny")}</div>`);}
 }
 async function task(path,button){
   button.disabled=true;
@@ -350,7 +354,7 @@ document.addEventListener("click",e=>{
   if(k.historyDay){pickDate(k.historyDay,true);return;}
   if("filterSource" in k||k.action==="day-models"){state.source=k.filterSource||"";state.company="";state.model="";state.period="day";selectView("models");return;}
   if(k.period){state.period=k.period;render();return;}
-  if("receiptModel" in k){receipt(k.receiptModel,k.source,k.company||"");return;}
+  if("receiptModel" in k){receipt(k.receiptModel,k.source,k.company||"",k.receiptDate);return;}
   if("project" in k){
     const project=k.project, sessions=list(state.data.sessions).filter(r=>(r.project||"")===project);
     listCursors.delete("project-sessions");
@@ -358,6 +362,7 @@ document.addEventListener("click",e=>{
   }
   if(k.action==="retry")load();
   if(k.action==="receipt")receipt();
+  if(k.action==="unpriced")showUnpriced(state.data);
   if(k.action==="filtered-receipt")receipt(state.model,state.source,state.company);
   if(k.action==="scan")task("/api/scan",b);
   if(k.action==="refresh-prices")refreshPrices();

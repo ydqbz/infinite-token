@@ -1,3 +1,4 @@
+.stack.pricing-page { grid-template-columns:minmax(0,1fr); }
 .pricing-page .price-layout { align-items:start; }
 .pricing-page .price-options { height:auto; flex:auto; overflow:visible; }
 .pricing-page .price-list { min-width:0; }
@@ -5,6 +6,16 @@
 .price-list .list-pager > div { margin-left:auto; }
 .price-row { gap:9px; }
 .price-row-name { flex:1; min-width:0; }
+.price-row-name small, .price-identity .subtext { overflow-wrap:anywhere; }
+.price-row-status { display:grid; justify-items:end; gap:2px; }
+.price-added { display:inline-block; font-size:11px; font-weight:600; color:var(--accent-visible); }
+.price-tools select, .price-tools input { min-width:0; max-width:100%; }
+.price-tools select { text-overflow:ellipsis; }
+.price-tools .tiny, .price-list .page-arrow { color:var(--ink); background:var(--quiet); border-color:var(--line); }
+.price-tools .tiny:enabled:hover, .price-list .page-arrow:enabled:hover { background:var(--tint-panel); border-color:var(--accent-visible); }
+.price-detail .footnote a { color:var(--accent-visible); }
+.price-detail .footnote a:hover { color:var(--ink); }
+.price-options .price-row:not([aria-pressed=true]):hover { background:var(--quiet); color:var(--ink); }
 .pricing-page .vendor-logo {
  width:27px; height:27px; flex:none; display:inline-grid; place-items:center;
  border-radius:7px; background:#f1f1ef; color:#151515;
@@ -21,6 +32,7 @@
 .price-notice { display:flex; align-items:center; gap:12px; padding:12px 16px; border-radius:10px;
  background:var(--panel); border:1px solid var(--line); overflow-wrap:anywhere;}
 .price-notice strong,.price-notice small {display:block;}
+.price-notice > div {min-width:0;line-height:1.6;}
 .price-notice small {margin-top:3px;color:var(--muted);}
 .price-indicator {width:10px;height:10px;background:var(--accent-visible,var(--ink));border-radius:50%;flex:none;}
 .price-notice[data-busy="true"] .price-indicator {

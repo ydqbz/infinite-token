@@ -1,6 +1,12 @@
 /* Studio settings, observed subscription snapshots and local habits. */
 .si-providers,.si-panels,.si-settings {display:grid;gap:15px;align-items:start;min-width:0}
 .si-providers {grid-template-columns:repeat(auto-fit,minmax(min(100%,267px),1fr))}
+.si-quota-head{margin-bottom:0}
+.si-quota-status{color:var(--bg-muted);font-size:12px;font-variant-numeric:tabular-nums;line-height:1.6}
+.si-quota-head .si-quota-status{margin-left:auto}
+.si-quota-status:empty{display:none}
+.si-quota-issue{color:var(--bg-ink);font-weight:550}
+.si-mini .si-quota-issue{color:var(--accent-visible);margin-bottom:8px}
 .si-provider,.si-manual {padding:20px}
 .si-provider.si-chosen {border-color:var(--accent-visible)}
 .si-provider h2,.si-settings h2,.si-panels h2,.si-mini h2 {font-size:18px;margin:0}
@@ -22,6 +28,17 @@
 .si-mini-window{display:block;margin-top:10px}
 .si-mini-window>.si-line{font-size:12px;color:var(--muted)}
 .si-mini-window>.si-line>b{font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums}
+.si-line>span:first-child{min-width:0;overflow-wrap:anywhere}
+.si-mini-window>.si-line>[data-quota-value],.si-window [data-quota-value]{font-size:20px;font-weight:600;white-space:nowrap;line-height:1.25;font-variant-numeric:tabular-nums;flex-shrink:0}
+.si-line [data-quota-value]:not([data-basis="snapshot"]){color:var(--accent-visible)}
+.si-quota-digit{display:inline-block;text-align:center;width:.61em;height:1.25em;vertical-align:top;overflow:hidden}
+.si-quota-digit>span{display:inline-block;position:relative;vertical-align:top;width:100%}
+.si-quota-digit [data-from]::before{position:absolute;inset:0;transform:translateY(-100%);content:attr(data-from) / ""}
+@keyframes si-quota-roll{from{transform:translateY(100%)}to{transform:translateY(0)}}
+@media(prefers-reduced-motion:no-preference){
+  html[data-motion="on"] .si-quota-digit [data-from]{animation:si-quota-roll .52s cubic-bezier(.22,.68,.24,1) both}
+  html[data-motion="on"] .si-mini-window .si-meter i,html[data-motion="on"] .si-window .si-meter i{transition:width .52s ease-out}
+}
 .si-forecast{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;margin-top:8px}
 .si-forecast small{display:block;color:var(--muted);font-size:11px;line-height:1.5}
 .si-forecast b{display:block;color:var(--ink);font-size:14px;font-weight:550;font-variant-numeric:tabular-nums;line-height:1.5}

@@ -68,6 +68,8 @@ class Ledger:
         self.price_lock = threading.Lock()
         self.state = {"scanning": False, "message": "准备就绪", "updated": ""}
         self.price_busy = False
+        self.new_model_check = threading.Event()
+        self._noticed_models = set()
         self._price_status = pricing.status(self.directory)
         self.catalog = pricing.catalog(self.directory)
         self.rate_book = pricing.RateBook(self.directory,self.catalog)
@@ -86,9 +88,15 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS files(
                     source TEXT, path TEXT, size INTEGER, mtime TEXT, error TEXT,
                     PRIMARY KEY(source,path));
+                CREATE TABLE IF NOT EXISTS csv_versions(
+                    source TEXT, uid TEXT, mtime_ns INTEGER NOT NULL, path TEXT NOT NULL,
+                    PRIMARY KEY(source,uid)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS notes(source TEXT PRIMARY KEY, nfiles INTEGER, note TEXT);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
                 CREATE TABLE IF NOT EXISTS legacy_codex(uid TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS codex_pairs(
+                    summary_uid TEXT, session TEXT, native_uid TEXT NOT NULL,
+                    PRIMARY KEY(summary_uid,session)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS summary_files(
                     source TEXT, path TEXT, signature TEXT NOT NULL, PRIMARY KEY(source,path));
                 CREATE TABLE IF NOT EXISTS session_descriptions(
@@ -108,6 +116,16 @@ class Ledger:
                 db.execute("INSERT OR IGNORE INTO legacy_codex SELECT uid FROM events WHERE source='Codex'")
                 db.execute("INSERT INTO meta VALUES('format_101','1')")
             db.execute("INSERT OR IGNORE INTO meta VALUES('revision','0')")
+            if not db.execute("SELECT 1 FROM meta WHERE k='codex_pair_check'").fetchone():
+                # A matching breakdown is only a reason to re-read the source.
+                # Never remove rows based on totals or timestamps alone.
+                suspect = db.execute("""SELECT 1 FROM events WHERE source='Codex'
+                    GROUP BY session,tokens,json_extract(payload,'$.input'),
+                        json_extract(payload,'$.output'),json_extract(payload,'$.cached')
+                    HAVING count(*)>1 LIMIT 1""").fetchone()
+                if suspect:
+                    db.execute("UPDATE files SET mtime='verify:' || substr(mtime,instr(mtime,':')+1) WHERE source='Codex'")
+                db.execute("INSERT INTO meta VALUES('codex_pair_check','1')")
             stamp = db.execute("SELECT v FROM meta WHERE k='updated'").fetchone()
             if stamp:
                 self.state["updated"] = stamp[0]
@@ -156,19 +174,32 @@ class Ledger:
     def _import_file(self, source, path, stat, version):
         # The file marker commits together with its rows. An interrupted scan retries
         # the entire file, and identical IDs never create a second ledger entry.
+        unknown = set()
         with self.db() as db:
             parse = extra_sources.parse_file if extra_sources.handles(source) else adapters.parse_file
             replaced_sessions = set()
             legacy = source == "Codex" and db.execute("SELECT 1 FROM legacy_codex LIMIT 1").fetchone()
             changes_before = db.total_changes
-            for event in parse(source, path):
+            paired = {}
+            events = parse(source, path, paired=paired) if source == "Codex" else parse(source, path)
+            for event in events:
                 imported = path.suffix.lower() == ".csv" and bool(event.get("tool"))
                 event_source = "外部用量 · " + event["tool"] if imported else source
                 event = dict(event, source=event_source)
                 key = event["key"]
                 tokens = int(event["total"])
-                if imported and key and tokens == 0:
-                    db.execute("DELETE FROM events WHERE source=? AND uid=?", (event_source,str(key)))
+                if imported and key:
+                    # A zero retracts the entry but must still block older exports.
+                    # Equal versions let later rows in the same file correct earlier ones.
+                    accepted = db.execute("""INSERT INTO csv_versions(source,uid,mtime_ns,path)
+                        VALUES(?,?,?,?) ON CONFLICT(source,uid) DO UPDATE SET
+                            mtime_ns=excluded.mtime_ns, path=excluded.path
+                        WHERE (excluded.mtime_ns,excluded.path) >= (csv_versions.mtime_ns,csv_versions.path)""",
+                        (event_source,str(key),stat.st_mtime_ns,str(path)))
+                    if not accepted.rowcount:
+                        continue
+                    if tokens == 0:
+                        db.execute("DELETE FROM events WHERE source=? AND uid=?", (event_source,str(key)))
                 if not key or tokens <= 0:
                     continue
                 if legacy:
@@ -178,6 +209,10 @@ class Ledger:
                 event["model"] = model
                 project = event.get("project") or "未归属项目"
                 session = event.get("session") or "未知会话"
+                if source == "Codex" and db.execute("""SELECT 1 FROM codex_pairs p
+                        JOIN events e ON e.source='Codex' AND e.uid=p.native_uid
+                        WHERE p.summary_uid=? AND p.session=?""", (key,session)).fetchone():
+                    continue  # An older copy must not resurrect a replaced summary.
                 if source == "Antigravity" and session not in replaced_sessions:
                     # DB and transcript can describe the same generation with different IDs.
                     # The adapter chooses one full, measurable source per client/session.
@@ -185,6 +220,8 @@ class Ledger:
                                (source,session,event.get("detail")))
                     replaced_sessions.add(session)
                 company, cost = self._price(event,day)
+                if model not in self.rate_book.latest and pricing.OPENAI_MODEL.fullmatch(model):
+                    unknown.add(model)
                 db.execute("""INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(source,uid) DO UPDATE SET day=excluded.day,
                     model=excluded.model,project=excluded.project,session=excluded.session,
@@ -199,6 +236,14 @@ class Ledger:
                            (json_extract(events.payload,'$.agent_id') IS NOT NULL))))""",
                     (event_source,str(key),day,model,project,session,tokens,company,cost,
                      json.dumps(event,ensure_ascii=False,separators=(",",":"))))
+            # The parser identified both representations in the same log.
+            # Retire only the exact summary, atomically with the native insert.
+            for (summary_uid, owner), native_uid in paired.items():
+                db.execute("INSERT OR IGNORE INTO codex_pairs VALUES(?,?,?)",
+                           (summary_uid, owner, native_uid))
+                db.execute("""DELETE FROM events WHERE source='Codex' AND uid=? AND session=?
+                              AND EXISTS(SELECT 1 FROM events WHERE source='Codex' AND uid=? AND session=?)""",
+                           (summary_uid, owner, native_uid, owner))
             if legacy:
                 # A verified file can contain only an inherited replay. Its old
                 # rows must also be reconciled even if the new parser emits none.
@@ -214,6 +259,13 @@ class Ledger:
                 db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
             db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                        (source,str(path),stat.st_size,version,""))
+        # Signal only after the import commits. No log-derived IDs leave the machine.
+        if unknown - self._noticed_models:
+            with self.lock:
+                self._noticed_models.update(unknown)
+                # A concurrent refresh already scans all public model IDs.
+                if not self.price_busy:
+                    self.new_model_check.set()
 
     def request_scan(self, after_current=False):
         with self.lock:
@@ -364,6 +416,9 @@ class Ledger:
                             try:
                                 stat = path.stat()
                                 generation = "1.1.0" if extra_sources.handles(source) else "1.0.1"
+                                if path.suffix.lower() == ".csv":
+                                    # Reprocess existing exports once to recover per-ID precedence.
+                                    generation = "csv-2"
                                 version = generation + ":" + str(stat.st_mtime_ns)
                                 related = getattr(adapters,"related_files",None)
                                 if source == "Antigravity" and related:
@@ -419,6 +474,7 @@ class Ledger:
             if self.price_busy:
                 return dict(self._price_status,refreshing=True)
             self.price_busy = True
+            self.new_model_check.clear()
             self._price_status = dict(state="refreshing", message="正在核对厂商价格",
                                       completedSources=0, totalSources=len(pricing.URLS),
                                       verifiedCount=0, totalModels=len(self.catalog), changedModels=[], failedSources=[])
@@ -477,12 +533,15 @@ class Ledger:
             self._summary = revision, (history,models,sources)
             return self._summary[1]
 
-    def data(self, day, days):
+    def data(self, day, days, *, trend_end=None):
         day_value = dt.date.fromisoformat(day)
-        start = day_value - dt.timedelta(days=days-1)
+        end = dt.date.fromisoformat(trend_end) if trend_end else day_value
+        if not 0 <= (end-day_value).days < days:
+            raise ValueError("选中日期不在趋势区间内")
+        start = end - dt.timedelta(days=days-1)
+        today = dt.datetime.now(ZONE).date().isoformat()
         with self.price_lock, self.db() as db:
             db.execute("BEGIN")
-            catalog = [self.rate_book.lookup(row["model"],day) for row in self.catalog]
             totals = empty_group()
             models, projects, sessions = {}, {}, {}
             for row in db.execute("SELECT source,model,project,session,tokens,company,cost FROM events WHERE day=?",(day,)):
@@ -511,12 +570,29 @@ class Ledger:
             daily = {r["date"]:dict(r) for r in db.execute("""SELECT day AS date, SUM(tokens) AS tokens,
                 SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
                 COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
-                WHERE day BETWEEN ? AND ? GROUP BY day""",(start.isoformat(),day))}
+                WHERE day BETWEEN ? AND ? OR day=? GROUP BY day""",(start.isoformat(),end.isoformat(),today))}
+            # Keep the sidebar and all visible points in the same read transaction.
+            today_totals = daily.get(today, empty_group()).copy()
+            today_totals.pop("date", None)
             trend = []
             for i in range(days):
                 label = (start+dt.timedelta(days=i)).isoformat()
                 trend.append(daily.get(label,empty_group(date=label)))
             history,all_models,counts = self._historical(db)
+            usage = collections.Counter()
+            for group in models.values():
+                usage[group["model"]] += group["tokens"]
+            # Do not mutate the date lookup cache when annotating rows with usage.
+            catalog = [dict(self.rate_book.lookup(name, day), usedTokens=usage[name])
+                       for name in self.rate_book.latest]
+            for name in dict.fromkeys(m["model"] for m in all_models):
+                if name in self.rate_book.latest or (name == "未知模型" and not usage[name]):
+                    continue
+                url = pricing.URLS["OpenAI"] if pricing.OPENAI_MODEL.fullmatch(name) else ""
+                catalog.append(dict(model=name, title=name, company="未知", url=url, evidenceUrl=url,
+                                    applicable=False, evidenceState="unpriced", priceSource="待核实官方价格",
+                                    usedTokens=usage[name]))
+            catalog.sort(key=lambda row: -row["usedTokens"])
             notes = {r["source"]:r for r in db.execute("SELECT * FROM notes")}
             failures = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error NOT IN ('','NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))
             gaps = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error IN ('NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))
@@ -535,7 +611,7 @@ class Ledger:
                 if source.startswith("外部用量 · "):
                     item["note"] = "通过CSV导入的用量"
                 sources.append(item)
-        return dict(date=day,today=dt.datetime.now(ZONE).date().isoformat(),days=days,
+        return dict(date=day,today=today,todayTotals=today_totals,days=days,
                     totals=totals,trend=trend,models=rank(models.values()),allModels=all_models,projects=rank(projects.values()),
                     sources=sources,prices=catalog,sessions=rank(sessions.values()),history=history,
                     status=self.status(),priceStatus=self.price_status())

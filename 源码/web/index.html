@@ -52,29 +52,33 @@
     <div id="drawer-body"></div><button id="resize-drawer" aria-label="调整窗口宽高，使用方向键微调" title="拖动调整宽高，方向键微调">◣</button>
   </dialog>
   <dialog id="update-window" aria-labelledby="update-heading">
-    <div class="update-head">
-      <img src="/assets/brand.svg" alt="" width="40" height="28">
-      <span>Infinite Token</span>
-      <button id="close-update" type="button" class="close" aria-label="关闭更新窗口">×</button>
+    <div class="update-title">
+      <div class="update-head">
+        <img src="/assets/brand.svg" alt="" width="40" height="28">
+        <span>Infinite Token</span>
+        <button id="close-update" type="button" class="close" aria-label="关闭更新窗口">×</button>
+      </div>
+      <svg id="update-motion" viewBox="0 0 100 50" aria-hidden="true">
+        <path class="update-track" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
+        <path class="update-sweep" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
+        <path class="update-tick" pathLength="100" d="m34 25 11 11 22-23"/>
+      </svg>
+      <h2 id="update-heading" tabindex="-1" autofocus>检查更新</h2>
+      <p id="update-versions"></p>
     </div>
-    <svg id="update-motion" viewBox="0 0 100 50" aria-hidden="true">
-      <path class="update-track" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
-      <path class="update-sweep" pathLength="100" d="M50 25C40 7 25 3 15 14C3 30 18 48 32 38C39 34 45 26 50 25C60 7 76 3 85 14C97 30 81 48 67 38C60 34 55 26 50 25Z"/>
-      <path class="update-tick" pathLength="100" d="m34 25 11 11 22-23"/>
-    </svg>
-    <h2 id="update-heading" tabindex="-1" autofocus>检查更新</h2>
-    <p id="update-versions"></p>
-    <p id="update-result" role="status"></p>
-    <div id="update-synopsis"></div>
-    <details id="release-details" hidden>
-      <summary>查看更新详情</summary>
-      <div id="release-entries"></div>
-    </details>
-    <div id="update-transfer" hidden>
-      <label for="update-progress" id="transfer-label">下载进度</label>
-      <progress id="update-progress"></progress>
+    <div id="update-body" tabindex="0" role="region" aria-label="更新说明与进度">
+      <p id="update-result" role="status"></p>
+      <div id="update-transfer" hidden>
+        <label for="update-progress" id="transfer-label">下载进度</label>
+        <progress id="update-progress"></progress>
+      </div>
+      <div id="update-synopsis"></div>
+      <details id="release-details" hidden>
+        <summary>查看更新详情</summary>
+        <div id="release-entries"></div>
+      </details>
+      <p id="last-install" hidden></p>
     </div>
-    <p id="last-install" hidden></p>
     <div class="update-actions">
       <button id="skip-update" type="button">跳过此版本</button>
       <button id="later-update" type="button">稍后提醒</button>
@@ -84,16 +88,16 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.4.2">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.4.3">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>Boost实时用量</dt><dd>Boost每秒检查日志，旧会话恢复写入后也能及时显示。曲线显示平滑速率，点选或悬停可看当秒入账的Token和模型。来源分批上报时，整批用量会在读到时入账。进入和退出Boost时显示无限环动画，运行期间两侧边灯同步呼吸。</dd></div>
-      <div><dt>订阅还能用多久</dt><dd>查看额度重置时间。数据充足时，Boost会按近期消耗速度估算剩余可用时间。</dd></div>
-      <div><dt>个人使用报告</dt><dd>按工具和模型筛选近7天或30天的习惯，与上一周期比较。也可以设置每周Token目标。</dd></div>
-      <div><dt>主题与侧栏</dt><dd>在迷你首页里预览日常和Boost配色，单项或全部恢复默认。拖窄侧栏仍可使用导航图标。</dd></div>
-      <div><dt>历史价格与试算</dt><dd>核对所选日期的价格依据和调价记录，刷新时可见进度。模型目录按厂商和系列筛选，每页10个。</dd></div>
-      <div><dt>会话、趋势与反馈</dt><dd>首页趋势图直接标出每天的用量，例如4.43亿或7.26千万。当天的Token和费用更新时，变化的数位会轻轻滚动。会话摘要每页10条，点击可展开。反馈页新增联系方式图标。</dd></div>
+      <div><dt>新模型自动收录</dt><dd>账本发现的新型号会出现在价格表里，gpt-6.3-astra已支持按使用日期计价。选择“当日待核实”可查看缺少适用费率的模型。</dd></div>
+      <div><dt>Boost每秒更新</dt><dd>近60秒曲线按日志上报间隔估算速率，短时采样不完整的部分用虚线标出。点选曲线可查看该秒实际入账量。</dd></div>
+      <div><dt>剩余额度更直观</dt><dd>开启Boost后，首页和订阅页显示两位小数的预估剩余百分比，数字平滑滚动。闲置时暂停估算，收到新余额后校准。原始快照可随时对照。</dd></div>
+      <div><dt>核对当日费用</dt><dd>点击总览中的待计价用量，按模型和工具查看哪些Token还没计价。后台刷新会保留选中的日期，并更新整个趋势区间。</dd></div>
+      <div><dt>修正重复入账</dt><dd>改进Codex用量去重。更正CSV时，保留工具名和ID即可用较新的记录覆盖旧值，填零可撤销。</dd></div>
+      <div><dt>窗口与更新说明</dt><dd>在支持的Windows系统上，标题栏随主题变色。展开更新详情后可单独滚动正文，操作按钮保持可见。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

@@ -84,26 +84,42 @@
 .contact-methods code {min-width:0;overflow-wrap:anywhere;font:16px/1.6 Consolas,monospace;color:var(--ink)}
 .copy-contact {font-size:12px;padding:6px 12px}
 #update-window {
+  --update-pad:clamp(16px,3vw,30px);
   inset:0;
   margin:auto;
-  width:min(480px,calc(100vw - 28px));
+  width:min(620px,calc(100vw - 32px));
   max-width:none;
-  height:max-content;
-  max-height:calc(100dvh - 32px);
-  padding:24px;
-  border:1px solid #53494b;
+  height:fit-content;
+  max-height:min(78dvh,800px);
+  padding:0;
+  border:1px solid var(--line);
   border-radius:16px;
-  background:linear-gradient(140deg,#282326f4,#1b1c20fa 64%);
+  background:var(--panel);
   backdrop-filter:blur(18px);
   box-shadow:0 24px 72px #0008;
-  overflow:auto;
+  overflow:hidden;
 }
 #update-window::backdrop {background:#07070abb;backdrop-filter:blur(3px)}
-#update-window[open] {animation:update-enter .18s ease-out}
+#update-window[open] {display:grid;grid-template-rows:auto minmax(0,1fr) auto;animation:update-enter .18s ease-out}
+#update-window > * {min-width:0}
+.update-title {padding:20px var(--update-pad) 16px}
+#update-body {
+  min-height:0;
+  padding-inline:var(--update-pad);
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  overflow-wrap:anywhere;
+  scrollbar-width:thin;
+  scrollbar-color:var(--line) transparent;
+  outline-offset:-3px;
+}
+#update-body:has(> :not([hidden]):not(:empty)) {padding-bottom:16px}
 @keyframes update-enter {from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){#update-window[open]{animation:none}}
 .update-head {display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600}
-.update-head .close {margin-left:auto}
+.update-head img {background:#222127;border-radius:7px}
+.update-head .close {margin-left:auto;background:var(--quiet);border-color:var(--line);color:var(--ink)}
+.update-head .close:hover {background:var(--tint-panel);border-color:var(--accent-visible)}
 #whats-new {
   margin: auto;
   inset: 0;
@@ -142,29 +158,44 @@
   #whats-new h2 {margin-block:9px}
   #whats-new form {padding-block:6px}
 }
-#update-heading {margin:23px 0 5px;font-size:25px;outline:none}
-#update-versions {font:14px/1.6 Consolas,"Microsoft YaHei UI",monospace;color:#c1b8ba}
-#update-result {font-size:14px;margin-top:14px;line-height:1.6;color:#ded6d4}
-#update-synopsis {line-height:1.6;font-size:14px;color:#ebe4e3;margin-top:12px}
-#update-synopsis:empty {display:none}
+#update-heading {margin:14px 0 5px;font-size:24px;outline:none}
+#update-versions {font:14px/1.6 Consolas,"Microsoft YaHei UI",monospace;color:var(--muted);overflow-wrap:anywhere}
+#update-result {font-size:14px;line-height:1.6;margin-bottom:10px}
+#update-synopsis {line-height:1.6;font-size:14px;color:var(--ink);margin-bottom:12px}
+#update-synopsis:empty,#update-body:has(#release-details[open]) #update-synopsis {display:none}
 #update-synopsis p {padding:3px 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
-#release-details {margin-top:14px;padding:12px 14px;background:#19191cbf;border:1px solid #434045;border-radius:9px}
-#release-details summary {cursor:pointer;color:#dbcecd;font-size:13px}
-#release-entries {font-size:13px;color:#cac7ca;line-height:1.65;overflow-wrap:anywhere}
-#release-entries article {padding-top:14px}
+#release-details summary {cursor:pointer;color:var(--accent-visible);font-size:14px;line-height:1.5;padding:8px 0;font-weight:600}
+#release-details[open] summary {position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line)}
+#release-entries {font-size:14px;color:var(--ink);line-height:1.75;overflow-wrap:anywhere}
+#release-entries article {padding-top:10px}
 #release-entries article+article {margin-top:14px;border-top:1px solid var(--line)}
-#release-entries h3 {font:600 16px Consolas,monospace;color:#f4e5e4}
+#release-entries h3 {font:600 16px Consolas,monospace;color:var(--accent-visible)}
 #release-entries p {margin-top:5px}
-#release-entries .note-section {font-weight:600;color:#f4eceb}
-.update-actions {display:flex;align-items:center;justify-content:flex-end;gap:7px;flex-wrap:wrap;margin-top:20px}
+#release-entries .note-section {font-weight:600;margin-top:12px}
+.update-actions {display:flex;align-items:center;justify-content:flex-end;gap:7px;flex-wrap:wrap;padding:14px var(--update-pad);border-top:1px solid var(--line)}
 .update-actions button,.update-actions a {font-size:13px;padding:8px 11px}
-.update-actions #skip-update {margin-right:auto;border-color:transparent;color:#b7b0b2;background:transparent}
-#release-site {color:#efaca7;text-underline-offset:3px}
-#update-transfer {margin-top:20px}
-#update-transfer label {display:block;font-size:13px;color:#c7c3c4}
-#update-progress {width:100%;height:6px;accent-color:#ed9288}
-#last-install {margin-top:15px;font-size:12px;line-height:1.7;color:var(--muted);overflow-wrap:anywhere}
-#last-install.install-warning {color:#ecc1a6}
+.update-actions #skip-update {margin-right:auto;border-color:transparent;color:var(--muted);background:transparent}
+#release-site {color:var(--accent-visible);text-underline-offset:3px}
+#update-transfer {margin-bottom:10px}
+#update-transfer label {display:block;font-size:13px;color:var(--muted)}
+#update-progress {width:100%;height:6px;accent-color:var(--accent)}
+#last-install {margin-top:10px;font-size:12px;line-height:1.7;color:var(--muted);overflow-wrap:anywhere}
+#last-install.install-warning {color:var(--accent-visible)}
+@media(max-width:400px){
+  #update-window {--update-pad:12px}
+  .update-actions {gap:4px}
+  .update-actions button,.update-actions a {font-size:12px;padding:7px 5px}
+}
+@media(max-height:580px){
+  #update-window {max-height:calc(100dvh - 48px)}
+  .update-title {position:relative;padding-block:12px 8px}
+  .update-head {position:absolute;right:var(--update-pad);top:10px}
+  .update-head img,.update-head span,#update-window #update-motion {display:none!important}
+  #update-heading {margin:0 38px 2px 0;font-size:20px}
+  #update-versions {font-size:12px}
+  #update-body:has(> :not([hidden]):not(:empty)) {padding-bottom:8px}
+  .update-actions {padding-block:8px}
+}
 @media(min-width:611px){.sidebar nav{min-height:0;overflow-y:auto}.sidebar .workspace,#check-update{flex-shrink:0}.sidebar:has(.workspace[hidden]) #check-update{margin-top:auto}}
 @media(min-width:611px) and (max-width:800px){#check-update{justify-content:center;margin-top:auto}#check-update span:not(.icon),#check-update small{display:none}}
 @container(max-width:660px){

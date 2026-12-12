@@ -238,7 +238,7 @@ def _subtract_native(delta, native):
     return result
 
 
-def _codex(path):
+def _codex(path, paired=None):
     previous = {}
     session = path.name.split(".jsonl")[0]
     model = project = turn = ""
@@ -346,7 +346,12 @@ def _codex(path):
         utc = _stamp(ts)
         owner = fork_parent if fork_parent and fork_time and utc < fork_time else session
         scope = (owner, turn)
-        recent, pending = pending, []
+        # Keep identical counts from different turns independent. Some older
+        # producers omit the turn entirely, so preserve their in-file fallback.
+        recent = [item for item in pending if item[1][0] == owner and
+                  (not turn or not item[1][1] or turn == item[1][1])]
+        pending = []
+        summary_key = _key("codex", turn or owner, utc, sorted((cumulative or raw).items()))
         if recent:
             # If this last-call record matches a native response, consume just
             # that response. Other native responses in the interval still stand.
@@ -358,6 +363,8 @@ def _codex(path):
             if matches:
                 key, used_scope, used, _ = matches[-1]
                 native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                if paired is not None and used_scope == scope and _usage_signature(used) == _usage_signature(raw):
+                    paired[summary_key, owner] = key
                 continue
             if delta and single:
                 remaining = _subtract_native(delta, [item[2] for item in recent])
@@ -381,9 +388,8 @@ def _codex(path):
                 raw = residual
                 for key, used_scope, used, _ in recent:
                     native_signatures[(used_scope,_usage_signature(used))].discard(key)
-        key = _key("codex", turn or owner, utc, sorted((cumulative or raw).items()))
         row = _codex_event(raw,ts,info.get("model") or p.get("model") or model,project,owner,
-                           key,single,detail)
+                           summary_key,single,detail)
         if row is not None:
             if not single and inconsistent:
                 row["complete"] = False
@@ -391,7 +397,9 @@ def _codex(path):
     for row, signature in legacy:
         matching = native_signatures.get(signature)
         if matching:
-            matching.pop()
+            native_key = matching.pop()
+            if paired is not None:
+                paired[row["key"], row["session"]] = native_key
         else:
             yield row
 
@@ -610,10 +618,10 @@ def _antigravity(path):
     yield from rows.values()
 
 
-def parse_file(source, path):
+def parse_file(source, path, *, paired=None):
     path = Path(path)
     if source == "Codex":
-        return _codex(path)
+        return _codex(path, paired)
     if source == "Claude Code":
         return _claude(path)
     if source == "Antigravity":

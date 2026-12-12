@@ -103,6 +103,14 @@ class LiveTests(unittest.TestCase):
         write(self.roll,self.native("n3",3))
         self.assertEqual(self.tick()["tokens"],3)
 
+    def test_identical_counts_from_different_turns_still_arrive(self):
+        write(self.roll, {"type":"session_meta","payload":{"id":"owner"}})
+        self.live.sample()
+        write(self.roll,self.native("first",37))
+        self.assertEqual(self.tick()["tokens"],37)
+        write(self.roll,{"type":"turn_context","payload":{"turn_id":"another"}},self.legacy(74,37))
+        self.assertEqual(self.tick()["tokens"],37)
+
     def test_new_session_header_anchors_its_first_total(self):
         self.live.sample()
         write(self.roll,{"type":"session_meta","payload":{"id":"owner","timestamp":self.stamp()}},
@@ -223,6 +231,39 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(retry["points"][-1], point)
         self.assertFalse(self.tick()["partial"])
         self.assertEqual(self.live.sample()["points"][-2], point)
+
+    def test_forked_context_does_not_block_metering_on_other_sessions(self):
+        self.roll.touch()
+        self.live.sample()
+        fork = self.c / "fork.jsonl"
+        write(fork, {"type":"session_meta", "payload":{"id":"child", "forked_from_id":"owner"}},
+              {"type":"compacted", "payload":{"history":"x" * (11 * 1024 * 1024)}})
+        child = self.native("child-response", 120, "child-model")
+        child["payload"]["thread_id"] = "child"
+        write(fork, child)
+        write(self.roll, self.native("main-response", 80))
+        point = self.tick()
+        self.assertFalse(point["partial"])
+        self.assertEqual(point["tokens"], 200)
+        self.assertEqual(self.tick()["tokens"], 0)
+
+    def test_stream_keeps_intermediate_samples_until_window_polls_again(self):
+        registry = LiveMonitors(self.root, roots=self.live.config)
+        self.addCleanup(registry.shutdown)
+        self.roll.touch()
+        key = "a" * 32
+        first = registry.sample(key, after=-1)
+        write(self.roll, self.native("one", 42, bias=2))
+        with registry.condition:
+            reader = registry.clients[key][1]
+            self.assertTrue(registry.condition.wait_for(
+                lambda: registry.frames[reader]["second"] >= first["second"] + 2, timeout=4))
+        latest = registry.sample(key, after=first["second"])
+        self.assertEqual([p["second"] for p in latest["points"]],
+                         list(range(first["second"], latest["second"] + 1)))
+        self.assertEqual([p["tokens"] for p in latest["points"] if p["tokens"]], [42])
+        registry.stop(key)
+        self.assertFalse(registry.frames)
 
     def test_concurrent_subscriptions_and_rapid_reentry(self):
         registry=LiveMonitors(self.root, roots=self.live.config,clock=lambda:self.now,monotonic=lambda:self.now)

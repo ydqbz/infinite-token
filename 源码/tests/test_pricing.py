@@ -186,7 +186,7 @@ class PriceTests(unittest.TestCase):
         with patch.object(pricing, "_fetch", side_effect=fetch), patch.dict(pricing.PARSERS, {"Anthropic":base, "Google":base}):
             result = pricing.refresh(self.directory)
         self.assertEqual(result["state"], "partial")
-        self.assertIn("11/26", result["message"])
+        self.assertIn(f"11/{len(self.catalog)}", result["message"])
 
     def test_dated_campaign_rates_and_unknown_intervals(self):
         book = pricing.RateBook(self.directory,self.catalog)

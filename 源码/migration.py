@@ -75,7 +75,11 @@ def install_previous(base: Path, directory: Path) -> bool:
             rel = file.relative_to(source)
             if file.is_file() and not (target / rel).exists():
                 (stage / rel).parent.mkdir(exist_ok=True)
-                shutil.copyfile(file, stage / rel)
+                # CSV corrections are ordered by the export's original mtime.
+                if file.suffix.lower() == ".csv":
+                    shutil.copy2(file, stage / rel)
+                else:
+                    shutil.copyfile(file, stage / rel)
                 extras.append(rel)
         for rel in extras:
             (target / rel).parent.mkdir(exist_ok=True)

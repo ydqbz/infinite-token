@@ -62,6 +62,45 @@ h1, h2, h3 { font-family: var(--interface-font); }
   font-variant-numeric: lining-nums tabular-nums;
 }
 .hero .metric-value { letter-spacing: -.035em; }
+.hero { container-type: inline-size; }
+.hero-metrics { flex-wrap: wrap; row-gap: 10px; }
+.hero .metric:first-child { flex: none; max-width: 100%; }
+.hero .metric-value:not(.unknown) { font-size: min(clamp(24px, 3.15vw, 48px), 10cqw); }
+.metric-pricing { display: flex; align-items: center; gap: 6px 20px; flex-wrap: wrap; }
+.metric-pricing > * { min-width: 0; }
+.pricing-covered { color: var(--muted); font-size: 13px; }
+.pricing-gap {
+  display: grid;
+  gap: 3px;
+  font-size: 13px;
+  text-align: left;
+  padding: 7px 12px;
+  line-height: 1.45;
+  color: var(--ink);
+  background: color-mix(in srgb,var(--panel) 88%,var(--accent));
+  border: 1px solid color-mix(in srgb,var(--line) 50%,var(--accent));
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.pricing-gap:hover { background: color-mix(in srgb,var(--panel) 77%,var(--accent)); }
+.pricing-gap strong { color: color-mix(in srgb,var(--accent-visible) 72%,var(--ink)); }
+.pricing-summary strong, .pricing-breakdown .link-btn { color: var(--accent-visible); }
+.pricing-summary, .pricing-breakdown li { display: grid; gap: 5px; line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; }
+.pricing-summary { padding-bottom: 16px; }
+.pricing-breakdown { margin: 0; padding: 0; list-style: none; }
+.pricing-breakdown li { border-top: 1px solid var(--line); padding: 14px 0; }
+.pricing-breakdown li div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.pricing-breakdown li :is(span,p) { font-size: 13px; color: var(--muted); }
+@container (max-width: 680px) {
+  .hero-metrics { gap: 12px; }
+  .metric + .metric { padding-left: 12px; }
+  .metric-pricing { column-gap: 10px; }
+  .pricing-gap { font-size: 12px; padding: 5px 8px; }
+}
+@container (max-width: 510px) {
+  .hero-metrics { flex-direction: column; }
+  .metric + .metric { padding-left: 0; border: none; }
+}
 .studio-readout strong { letter-spacing: -.025em; }
 
 @media (forced-colors: active) {

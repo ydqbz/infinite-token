@@ -53,6 +53,7 @@ const StudioInsights = (() => {
     const vars=palette(s,root.classList.contains("studio-active"));
     for(const [name,value] of Object.entries(vars)) root.style.setProperty("--"+name,value);
     root.style.colorScheme=luminance(vars.bg)>.28?"light":"dark";
+    window.chrome?.webview?.postMessage?.(`caption:${vars.bg}:${vars["bg-ink"]}`);
     root.dataset.reducedMotion=String(s.reduceMotion||media.matches);
     root.dataset.motion=root.dataset.reducedMotion==="true"?"off":"on";
     window.dispatchEvent(new CustomEvent("studio-preferences",{detail:s}));
@@ -61,16 +62,17 @@ const StudioInsights = (() => {
   const numberFmt=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:3});
   const fmtCount=n=>numberFmt.format(n);
   const displayTime=(ts,seconds=false)=>new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",...(seconds?{second:"2-digit"}:{}),hourCycle:"h23"}).format(ts*1000);
-  let quotaData=null,quotaRequest=null,quotaRead=0,quotaWrite=0;
+  let quotaData=null,quotaRequest=null,quotaRead=0,quotaWrite=0,quotaIssue="",quotaExpiry;
   let detailProvider="",modePreview=false;
   function sortedProviders(data) {
     const now=Date.now()/1000;
-    function byReset(a,b){return (a.resetAt>now?a.resetAt:Infinity)-(b.resetAt>now?b.resetAt:Infinity)||b.observedAt-a.observedAt;}
+    const expired=r=>r.resetAt!=null&&r.resetAt<=now;
+    function byReset(a,b){return Number(expired(a))-Number(expired(b))||(a.resetAt>now?a.resetAt:Infinity)-(b.resetAt>now?b.resetAt:Infinity)||b.observedAt-a.observedAt;}
     return data.providers.map(name=>({name,rows:data.windows.filter(r=>r.provider===name).sort(byReset)}))
       .sort((a,b)=>{if(!a.rows.length||!b.rows.length)return b.rows.length-a.rows.length;return byReset(a.rows[0],b.rows[0]);});
   }
   function until(reset) {
-    if(!reset)return "重置时间未知";
+    if(reset==null)return "重置时间未知";
     const minutes=Math.ceil((reset*1000-Date.now())/60000);
     if(minutes<=0)return "已到重置时间，等待新记录";
     const days=Math.floor(minutes/1440),h=Math.floor(minutes%1440/60),m=minutes%60;
@@ -84,7 +86,7 @@ const StudioInsights = (() => {
   }
   function remaining(row){
     if(!row)return "未知";
-    if(row.resetAt && row.resetAt<=Date.now()/1000) return "待同步";
+    if(row.resetAt!=null && row.resetAt<=Date.now()/1000) return "待同步";
     return fmtCount(row.remaining)+(row.unit==="%"?"%":" "+row.unit);
   }
   function meter(row){
@@ -93,9 +95,55 @@ const StudioInsights = (() => {
   }
   function freshness(row) {
     const old=Date.now()/1000-row.observedAt>3600;
-    return [row.origin==="manual"?"手动记录":"本地日志",displayTime(row.observedAt),old?"较早快照":""].filter(Boolean).join(" · ");
+    const expired=row.resetAt!=null&&row.resetAt<=Date.now()/1000;
+    const actual=boostOn()&&row.unit==="%"?(expired?"上期快照":"快照")+fmtCount(row.remaining)+"%":"";
+    return [actual,row.origin==="manual"?"手动记录":"本地日志",displayTime(row.observedAt,true),old?"较早快照":""].filter(Boolean).join(" · ");
   }
   const boostOn=()=>Boolean(window.InfiniteBoost?.active);
+  function quotaHeadline(row,mini=false){
+    const raw=remaining(row),percent=boostOn()&&row.unit==="%"&&raw!=="待同步";
+    const tag=mini?"b":"strong";
+    const label=percent?'<span data-quota-kind> · 快照剩余</span>':mini?"":" · 快照剩余";
+    return `<span class="si-line"><span>${esc(row.window)}${label}</span><${tag}${percent?' data-quota-value':''}>${esc(raw)}</${tag}></span>`;
+  }
+  let previousPercents=new Map();
+  function paintPercent(container,row,now,current){
+    const value=container.querySelector("[data-quota-value]");
+    if(!value)return;
+    const reading=QuotaPace.percent(row,now);
+    if(!reading)return;
+    const {basis}=reading;
+    const key=JSON.stringify([row.provider,row.window,row.origin,row.resetAt]);
+    const prior=previousPercents.get(key),text=reading.value.toFixed(2)+"%";
+    current.set(key,text);
+    if(value.dataset.basis!==basis){
+      value.dataset.basis=basis;
+      const kind=container.querySelector("[data-quota-kind]");
+      kind.textContent=basis==="snapshot"?" · 快照剩余":basis==="rate"?" · 估算剩余":" · 粗估剩余";
+      kind.title=basis==="snapshot"?"来源记录的剩余额度":basis==="rate"?
+        "按此窗口近期消耗速度和同一工具有新增用量的秒数估算":
+        "暂无可用速率。同一工具有新增用量的每秒粗估消耗0.01个百分点，累计最多0.25个百分点。";
+    }
+    if(value.dataset.reading===text)return;
+    value.dataset.reading=text;
+    const bar=container.querySelector(".si-meter i");
+    if(bar)bar.style.width=text;
+    // Roll only the changed digits, aligned from the decimal point. The old
+    // glyph is decorative so assistive tools read just the new percentage.
+    const animate=prior&&prior!==text&&!document.hidden&&document.documentElement.dataset.motion==="on"&&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    value.innerHTML=[...text].map((digit,i)=>{
+      if(!/\d/.test(digit))return digit;
+      const from=animate?prior[prior.length-text.length+i]:null;
+      const change=from&&from!==digit?`<span data-from="${from}">${digit}</span>`:digit;
+      return `<span class="si-quota-digit">${change}</span>`;
+    }).join("");
+  }
+  function finishRoll(e){
+    if(e.animationName==="si-quota-roll")e.target.removeAttribute("data-from");
+  }
+  document.addEventListener("animationend",finishRoll);
+  document.addEventListener("animationcancel",finishRoll);
   function forecast(row){
     return `<span class="si-forecast" data-forecast="${quotaData.windows.indexOf(row)}">
       <span><small>预计还能用</small><b data-eta>正在积累样本</b></span>
@@ -113,9 +161,11 @@ const StudioInsights = (() => {
       if(secs===null||(row.resetAt && now+secs>=row.resetAt))return;
       if(!first.has(row.provider)||secs<estimates[first.get(row.provider)].seconds)first.set(row.provider,i);
     });
+    const current=new Map();
     for(const node of nodes){
       const index=Number(node.dataset.forecast),row=quotaData.windows[index],estimate=estimates[index];
       if(!row)continue;
+      paintPercent(node.parentElement,row,now,current);
       const soon=windowCounts.get(row.provider)>1 && first.get(row.provider)===index;
       const reset=row.resetAt?(row.resetAt>now?QuotaPace.duration(row.resetAt-now):"已到重置时间"):"未知";
       const note=(soon?"预计最先用完 · ":"")+estimate.note;
@@ -125,22 +175,23 @@ const StudioInsights = (() => {
         if(el.textContent!==value)el.textContent=value;
       }
     }
+    previousPercents=current;
   }
   function quotaMini(data){
     const rows=sortedProviders(data).slice(0,3).map(({name,rows})=>{
       const row=rows[0];
       if(boostOn() && row){
-        const windows=rows.slice(0,3).map(w=>`<span class="si-mini-window"><span class="si-line"><span>${esc(w.window)}</span><b>${esc(remaining(w))}</b></span>${meter(w)}${forecast(w)}</span>`).join("");
+        const windows=rows.slice(0,3).map(w=>`<span class="si-mini-window">${quotaHeadline(w,true)}${meter(w)}${forecast(w)}<small>${esc(freshness(w))}</small></span>`).join("");
         return `<button type="button" class="si-summary" data-si-provider="${esc(name)}">${identity(name)}${windows}${rows.length>3?`<small>查看全部${rows.length}个窗口 ↗</small>`:""}</button>`;
       }
       return `<button type="button" class="si-summary" data-si-provider="${esc(name)}"><span class="si-line">${identity(name)}<b class="si-value">${esc(remaining(row))}</b></span>${meter(row)}<small>${row?esc(row.window+" · "+until(row.resetAt)):"缺少可读额度快照"}</small>${row?`<small>${esc(freshness(row))}</small>`:""}</button>`;
     }).join("");
-    return `<header class="panel-header"><h2>订阅额度</h2><button class="link-btn" type="button" data-si-nav="quotas">查看全部 ↗</button></header>${rows}`;
+    return `<header class="panel-header"><h2>订阅额度</h2><button class="link-btn" type="button" data-si-nav="quotas">查看全部 ↗</button></header><div role="status" class="si-quota-status" data-si-status></div>${rows}`;
   }
   function quotaWindow(row){
     const reset=row.resetAt ? `<time>${esc(displayTime(row.resetAt))}</time>` : "";
     const remove=row.origin==="manual" ? `<button type="button" class="link-btn si-remove" data-si-remove="${esc(row.provider)}" data-si-label="${esc(row.window)}">移除手动记录</button>` : "";
-    return `<section class="si-window"><div class="si-line"><span>${esc(row.window)} · 快照剩余</span><strong>${esc(remaining(row))}</strong></div>${meter(row)}${boostOn()?forecast(row):""}<p>${esc(until(row.resetAt))}${reset}</p><small>${esc(freshness(row))}</small>${remove}</section>`;
+    return `<section class="si-window">${quotaHeadline(row)}${meter(row)}${boostOn()?forecast(row):""}<p>${esc(until(row.resetAt))}${reset}</p><small>${esc(freshness(row))}</small>${remove}</section>`;
   }
   function quotaDetails(data){
     const providers=listPage("subscriptions","providers",sortedProviders(data),"订阅来源");
@@ -154,26 +205,74 @@ const StudioInsights = (() => {
   function manualForm() {
     return `<details class="panel si-manual"><summary>手动记录其他订阅额度</summary><form data-si-form><label>订阅或工具<input name="provider" list="si-provider-options" required maxlength="60" placeholder="如 Gemini"></label><datalist id="si-provider-options"></datalist><label>额度窗口<input name="window" required maxlength="60" placeholder="如 每月积分"></label><label>剩余额度<input name="remaining" type="number" required min="0" step="any"></label><label>单位<select name="unit">${["%","积分","次","Token","USD"].map(v=>`<option>${v}</option>`).join("")}</select></label><label>下次重置（本机时间，可留空）<input name="reset" type="datetime-local"></label><button class="si-primary" type="submit">保存快照</button><output role="status"></output></form></details>`;
   }
+  function paintQuotaStatus(){
+    const refreshing=Boolean(quotaRequest?.force);
+    for(const el of document.querySelectorAll("[data-si-status]")){
+      const checked=quotaData?.checked;
+      const message=refreshing?"正在刷新快照…":quotaIssue?quotaIssue+(quotaData?.windows.length?" 已保留已有快照。":""):
+        checked&&!el.closest("[data-si-mini]")?"上次检查 "+displayTime(checked,true):"";
+      if(el.textContent!==message)el.textContent=message;
+      el.classList.toggle("si-quota-issue",Boolean(quotaIssue)&&!refreshing);
+    }
+    for(const button of document.querySelectorAll("[data-si-refresh]")){
+      button.disabled=refreshing;
+      const text=refreshing?"刷新中…":"刷新快照";
+      if(button.textContent!==text)button.textContent=text;
+    }
+  }
   function paintQuota(pageChanged=false){
-    if(!quotaData)return;
     const mini=document.querySelector("[data-si-mini]"),grid=document.querySelector("[data-si-grid]");
+    if(!quotaData){
+      if(quotaIssue){
+        if(mini)mini.innerHTML='<span class="si-message" role="status">读取订阅额度失败。</span> <button type="button" data-si-retry>重试</button>';
+        if(grid)grid.textContent="";
+      }
+      paintQuotaStatus();
+      return;
+    }
     const active=boostOn();
-    if(mini&&(mini.snapshot!==quotaData||mini.boost!==active)){mini.innerHTML=quotaMini(quotaData);mini.snapshot=quotaData;mini.boost=active;}
+    if(mini&&(pageChanged||mini.snapshot!==quotaData||mini.boost!==active)){mini.innerHTML=quotaMini(quotaData);mini.snapshot=quotaData;mini.boost=active;}
     if(grid&&(pageChanged||grid.snapshot!==quotaData||grid.boost!==active)){grid.innerHTML=quotaDetails(quotaData);grid.snapshot=quotaData;grid.boost=active;const options=document.getElementById("si-provider-options");
       if(options)options.innerHTML=quotaData.providers.map(s=>`<option value="${esc(s)}"></option>`).join("");}
+    paintQuotaStatus();
     tickForecast();
   }
   window.addEventListener("boost-sample",e=>{
-    QuotaPace.observe(e.detail);
+    if(!boostOn())previousPercents.clear();
+    QuotaPace.observe(e.detail,boostOn());
     if(document.querySelector("[data-si-mini],[data-si-grid]"))paintQuota();
   });
-  function loadQuota(force=false) {
-    if(quotaData&&!force)paintQuota();
-    if(quotaRequest||(!force&&quotaData&&Date.now()-quotaRead<30000))return;
-    const writeAtStart=quotaWrite;
-    quotaRequest=get("/api/quotas").then(data=>{if(quotaWrite!==writeAtStart)return;quotaData=data;quotaRead=Date.now();paintQuota();}).catch(()=>{
-      if(!quotaData)document.querySelectorAll("[data-si-mini],[data-si-grid]").forEach(el=>el.innerHTML='<span class="si-message">读取订阅额度失败。</span> <button type="button" data-si-retry>重试</button>');
-    }).finally(()=>{quotaRequest=null;});
+  function scheduleQuotaExpiry(){
+    clearTimeout(quotaExpiry);
+    const now=Date.now(),next=quotaData.windows.reduce((soonest,row)=>{
+      const reset=row.resetAt*1000;
+      return reset>now?Math.min(soonest,reset):soonest;
+    },Infinity);
+    if(Number.isFinite(next))quotaExpiry=setTimeout(()=>{
+      paintQuota(true);
+      scheduleQuotaExpiry();
+    },Math.min(2147483647,next-now+25));
+  }
+  function acceptQuota(data){
+    quotaData=data;quotaRead=Date.now();quotaIssue=data.warning||"";
+    scheduleQuotaExpiry();
+    paintQuota();
+  }
+  async function loadQuota(force=false,poll=false) {
+    paintQuota();
+    if(quotaRequest&&(!force||quotaRequest.force))return;
+    if(!force&&!poll&&quotaData&&Date.now()-quotaRead<30000)return;
+    // A click supersedes a background read, but neither may undo a manual edit.
+    const request=quotaRequest={force,write:quotaWrite};
+    paintQuotaStatus();
+    try{
+      const data=await get(force?"/api/quotas?refresh=1":"/api/quotas");
+      if(quotaRequest===request&&quotaWrite===request.write)acceptQuota(data);
+    }catch{
+      if(quotaRequest===request&&quotaWrite===request.write)quotaIssue="刷新额度失败。";
+    }finally{
+      if(quotaRequest===request){quotaRequest=null;paintQuota();}
+    }
   }
   function loadHabits(el) { HabitReport.mount(el, settings().habitsEnabled); }
   const colorFields={
@@ -235,7 +334,7 @@ const StudioInsights = (() => {
   function page(key) {
     if(key==="settings")return '<div data-si-settings></div>';
     if(key==="habits")return '<div data-si-habits>正在读取统计…</div>';
-    return '<div class="stack"><div class="panel-header"><span>额度快照 · 北京时间</span><button class="tiny" type="button" data-si-retry>刷新快照</button></div><div data-si-grid class="si-providers">正在读取订阅额度…</div>'+manualForm()+'</div>';
+    return '<div class="stack"><div class="panel-header si-quota-head"><span>额度快照 · 北京时间</span><span class="si-quota-status" role="status" data-si-status></span><button class="tiny" type="button" data-si-refresh data-si-retry>刷新快照</button></div><div data-si-grid class="si-providers">正在读取订阅额度…</div>'+manualForm()+'</div>';
   }
   function mount(){
     const box=document.querySelector("[data-si-settings]");
@@ -292,9 +391,9 @@ const StudioInsights = (() => {
     try{
       const res=await fetch("/api/quotas",{method:"POST",headers:{"Content-Type":"application/json","X-Infinite-Token":"1"},body:JSON.stringify(values)});
       const data=await res.json();if(!res.ok)throw Error(data.error||"保存失败");
-      quotaWrite+=1;quotaData=data;quotaRead=Date.now();paintQuota();if(out)out.textContent="已保存额度快照";else toast("已移除手动快照");
+      quotaWrite+=1;acceptQuota(data);if(out)out.textContent="已保存额度快照";else toast("已移除手动快照");
     }catch(error){if(out)out.textContent=error.message;else toast(error.message);}finally{button.disabled=false;}
   }
-  setInterval(()=>{if(!document.hidden&&document.querySelector("[data-si-mini],[data-si-grid]"))loadQuota(true);},30000);
+  setInterval(()=>{if(!document.hidden&&document.querySelector("[data-si-mini],[data-si-grid]"))loadQuota(false,true);},30000);
   return {page,mini:()=>'<section class="panel panel-inner si-mini" data-si-mini aria-label="订阅额度">正在读取订阅额度…</section>',mount,apply,settings,paintQuota};
 })();

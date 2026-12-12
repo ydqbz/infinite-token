@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -59,6 +60,19 @@ class MigrationTests(unittest.TestCase):
         for rel in ("导入/ignore.txt", "instance.lock", "instance.json"):
             self.assertFalse((self.target/rel).exists())
         self.assertFalse(self.install())
+
+    def test_csv_corrections_keep_original_timestamps_when_copied_in_reverse_order(self):
+        self.start_database()
+        imports = self.original / "导入"
+        imports.mkdir()
+        for name, stamp in (("a-correction.csv", 1_790_000_002), ("z-original.csv", 1_790_000_001)):
+            path = imports / name
+            path.write_text(name, encoding="utf-8")
+            os.utime(path, (stamp, stamp))
+        self.assertTrue(self.install())
+        for path in imports.glob("*.csv"):
+            migrated = self.target / "导入" / path.name
+            self.assertEqual(migrated.stat().st_mtime_ns, path.stat().st_mtime_ns)
 
     def test_unknown_schema_or_non_database_is_never_published(self):
         self.db.write_bytes(b"not a sqlite database"*10)

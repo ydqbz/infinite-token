@@ -144,10 +144,17 @@ function initSupport() {
   changesDialog.addEventListener("cancel", acknowledgeChanges);
   changesDialog.addEventListener("close", () => draw(current));
 
+  $("release-details").addEventListener("toggle", event => {
+    const details = event.currentTarget;
+    details.querySelector("summary").textContent = details.open ? "收起更新详情" : "查看更新详情";
+    $("update-body").scrollTop = 0;
+  });
+
   function openUpdate() {
     if (!dialog.open) {
       $("release-details").open = false;
       dialog.showModal();
+      $("update-body").scrollTop = 0;
       $("update-heading").focus();
     }
   }
@@ -155,6 +162,7 @@ function initSupport() {
   function draw(snapshot) {
     current = snapshot;
     const {phase, currentVersion, latestVersion, canInstall, installResult} = snapshot;
+    if (dialog.dataset.phase !== phase) $("update-body").scrollTop = 0;
     dialog.dataset.phase = phase;
     if (manualFeedback && ["current","available","error"].includes(phase)) {
       manualFeedback = false;

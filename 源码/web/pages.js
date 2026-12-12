@@ -4,7 +4,7 @@ const presentation = {
  activity:"按日期回看活动记录",flow:"比较项目用量与费用，再查看模型构成",sources:"查看本机工具与计量覆盖范围",prices:"按使用日期查阅模型费率",feedback:"提交使用反馈或联系项目作者",
  quotas:"剩余额度、数据来源和下一次重置",habits:"查看常用时段与模型偏好",settings:"调整主题、动效与本机统计"
 };
-const panels = {page:0,pageSize:14,source:"",vendor:"",family:"",priceModel:"",search:"",flowDays:7,flowProject:null,flowModel:0};
+const panels = {page:0,pageSize:14,source:"",vendor:"",family:"",priceModel:"",priceScope:"",search:"",flowDays:7,flowProject:null,flowModel:0};
 function watermark(){
  const strokes=[];
  function curve(width,start=0,end=Math.PI*2){
@@ -29,9 +29,38 @@ function heroValue(text) {
    '<span data-glyph="'+esc(ch)+'"'+(/\d/.test(ch)?' class="metric-digit"':'')+'></span>').join('');
  return '<span class="metric-exact">'+esc(text)+'</span><span class="metric-glyphs" aria-hidden="true">'+glyphs+'</span>';
 }
+function heroCoverage(t){
+ if(!t.tokens)return "";
+ const rate = `计价覆盖${esc(coverageRate(t))}`;
+ if(t.pricedTokens===t.tokens)return `<span class="pricing-covered">${rate}</span>`;
+ return `<button class="pricing-gap" data-action="unpriced" aria-haspopup="dialog">
+   <span>${rate}</span><strong>${fmt(t.tokens-t.pricedTokens)}Token待计价 <span aria-hidden="true">↗</span></strong>
+ </button>`;
+}
+function showUnpriced(d){
+ const t=d.totals, rates=new Map(list(d.prices).map(row=>[row.model,row]));
+ const pending=r=>r.tokens-r.pricedTokens;
+ const rows=list(d.models).filter(r=>pending(r)>0).sort((a,b)=>pending(b)-pending(a));
+ const subtotal=covered(t) ? "已计价小计 "+esc(amount(t)) : "全部待计价";
+ drawer("待计价明细",()=>{
+   const page=listPage("unpriced",d.date,rows,"待计价模型");
+   const items=page.rows.map(row=>{
+     const rate=rates.get(row.model);
+     const note=!rate||rate.evidenceState==="unpriced" ? "暂无已核实的模型费率" : rate.applicable===false
+       ? "费率未覆盖"+esc(d.date) : "当日有费率，具体原因见收据";
+     return `<li><div><b>${esc(row.model)}</b><span>${esc(row.source)}</span></div>
+       <div><strong>${fmt(pending(row))}Token待计价</strong>
+       ${btn("查看收据 ↗",`data-receipt-model="${esc(row.model)}" data-receipt-date="${esc(d.date)}" data-source="${esc(row.source)}" data-company="${esc(row.company)}" aria-label="查看${esc(row.source)}的${esc(row.model)}收据"`)}</div>
+       <p>${note}</p></li>`;
+   }).join("");
+   return `<div class="pricing-summary"><p>${esc(d.date)} · ${subtotal}</p>
+     <p>${esc(coverage(t))}</p><strong>${fmt(pending(t))}Token待计价，未计入费用</strong></div>
+     <ul class="pricing-breakdown">${items}</ul>${page.footer}`;
+ });
+}
 function overview(d){
  const t=d.totals, modelCount=new Set(d.models.map(m=>m.model)).size, sourceCount=new Set(d.models.map(m=>m.source)).size;
- return `<div class="stack"><section class="panel hero">${watermarkMarkup}<div class="hero-overline">${esc(shortDate(d.date))} · 已入账用量</div><div class="hero-metrics" data-metric-date="${esc(d.date)}"><div class="metric"><div class="metric-label">当日Token</div><strong class="metric-value">${heroValue(fmt(t.tokens))}</strong></div><div class="metric"><div class="metric-label">${partial(t)?"已计价小计":"API折算费用"}</div><strong class="metric-value ${covered(t)?"":"unknown"}">${heroValue(displayCost(t))}</strong></div></div><div class="hero-foot">${modelCount}个模型　·　${sourceCount}个工具　　${btn("查看当日收据 ↗",'data-action="receipt"',"receipt-link")}${coverage(t)?`<small>${esc(coverage(t))}</small>`:""}</div></section><div class="home-columns"><div class="home-analysis"><div id="studio-trend">${dailyTrend()}</div><section class="panel panel-inner">${header("模型用量排行",btn("查看明细 ↗",'data-action="day-models"'))}${modelTable(list(d.models).slice(0,8))}</section></div><div class="home-context">${StudioInsights.mini()}${toolShares(d)}</div></div></div>`;
+ return `<div class="stack"><section class="panel hero">${watermarkMarkup}<div class="hero-overline">${esc(shortDate(d.date))} · 已入账用量</div><div class="hero-metrics" data-metric-date="${esc(d.date)}"><div class="metric"><div class="metric-label">当日Token</div><strong class="metric-value">${heroValue(fmt(t.tokens))}</strong></div><div class="metric metric-pricing"><div><div class="metric-label">${partial(t)?"已计价小计":"API折算费用"}</div><strong class="metric-value ${covered(t)?"":"unknown"}">${heroValue(displayCost(t))}</strong></div>${heroCoverage(t)}</div></div><div class="hero-foot">${modelCount}个模型　·　${sourceCount}个工具　　${btn("查看当日收据 ↗",'data-action="receipt"',"receipt-link")}</div></section><div class="home-columns"><div class="home-analysis"><div id="studio-trend">${dailyTrend()}</div><section class="panel panel-inner">${header("模型用量排行",btn("查看明细 ↗",'data-action="day-models"'))}${modelTable(list(d.models).slice(0,8))}</section></div><div class="home-context">${StudioInsights.mini()}${toolShares(d)}</div></div></div>`;
 }
 function displayCost(r){return r.tokens>0?amount(r):usd(0);}
 function shortDate(s){return `${+s.slice(5,7)}月${+s.slice(8,10)}日`;}
