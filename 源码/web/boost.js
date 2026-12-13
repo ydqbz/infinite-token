@@ -8,6 +8,8 @@
   const clamp = (value,min,max) => Math.max(min,Math.min(value,max));
   const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let active = false, request = null, timer = 0, snapshot = null, failure = '', pinned = null, hover = null;
+  let watchingModels = false, floating = false, background = false, lastPoll = 0;
+  const watching = () => floating || ((active || watchingModels) && !background && !document.hidden);
   let monitor = null, monitorId = null, toggle, frame, grip, storedWidth = 206, dragging = false;
   let rates = new Map(), displaySecond = 0, estimateTimer = 0;
   const maxEstimatedSeconds = 8;
@@ -118,16 +120,15 @@
 
   // Only the display uses an estimate. Keep the server's observation buckets
   // intact for the breakdown, the quota forecast and keyboard inspection.
-  function nextRate(previous, second, tokens, incomplete) {
-    const gap = incomplete ? (previous?.gap || 0) + 1 : 0;
-    if (incomplete && (!previous || gap > maxEstimatedSeconds)) return null;
+  // Each log flushes on its own cadence. A tiny report from another tool
+  // must not reset the interval of an existing source.
+  function sourceRate(previous, second, tokens) {
     const state = previous ? {...previous} : {
-      since:second, last:null, mass:0, span:0, cadence:0, level:0, rate:0, idle:false
+      last:null, mass:0, span:0, cadence:0, level:0, rate:0
     };
-    state.gap = gap;
     if (tokens > 0) {
       // Weight batches by elapsed time. A first report has no known interval.
-      const first = state.last === null || state.idle;
+      const first = state.last === null;
       // Until the second report, use a 15 s batch as a conservative prior.
       // Its duration must not outweigh a real, possibly one-second interval.
       const interval = first ? 15 : second-state.last;
@@ -137,23 +138,39 @@
       state.span = state.span * weight + interval;
       state.cadence = first ? interval : interval + weight*(state.cadence-interval);
       state.last = second;
-      state.idle = false;
     }
-    const quiet = second - (state.last ?? state.since);
+    const quiet = second - state.last;
     const expected = clamp(Math.ceil(state.cadence)+1, 3, 20);
     const stop = Math.max(20, expected+9);
-    if (quiet >= stop) {
-      state.idle = true;
-      state.level = state.rate = 0;
-    } else if (state.last !== null) {
-      // Allow the next batch to arrive before fading out an idle session.
-      const target = state.mass / state.span;
-      state.level += (target - state.level) * .38;
-      const fade = clamp((quiet - expected) / (stop - expected), 0, 1);
-      state.rate = state.level * (1 - .09 * Math.min(1,quiet/expected)) *
-        (1 - fade*fade*(3 - 2*fade));
-    }
+    if (quiet >= stop) return null;
+    // Let the next batch arrive before fading out an idle source.
+    state.level += (state.mass/state.span - state.level) * .38;
+    const fade = clamp((quiet - expected) / (stop - expected), 0, 1);
+    state.rate = state.level * (1 - .09 * Math.min(1,quiet/expected)) *
+      (1 - fade*fade*(3 - 2*fade));
     return state;
+  }
+
+  function nextRate(previous, second, point, incomplete) {
+    const gap = incomplete ? (previous?.gap || 0) + 1 : 0;
+    if (incomplete && (!previous || gap > maxEstimatedSeconds)) return null;
+    const totals = new Map();
+    for (const row of point?.models || []) {
+      if (Number.isFinite(row.tokens) && row.tokens > 0)
+        totals.set(row.source, (totals.get(row.source) || 0) + row.tokens);
+    }
+    // Allow older samplers to send a total without a model breakdown.
+    if (!totals.size && point?.tokens > 0) totals.set("",point.tokens);
+    const sources = new Map();
+    let rate = 0, calibrating = false;
+    for (const name of new Set([...(previous?.sources.keys() || []), ...totals.keys()])) {
+      const value = sourceRate(previous?.sources.get(name), second, totals.get(name) || 0);
+      if (!value) continue;
+      sources.set(name,value);
+      rate += value.rate;
+      if (value.provisional) calibrating = true;
+    }
+    return {sources,rate,gap,calibrating,idle:!sources.size};
   }
 
   function updateRates(data) {
@@ -168,7 +185,7 @@
       const point = points.get(second);
       const valid = Number.isFinite(point?.tokens) && point.tokens >= 0;
       const partial = point?.partial ?? (second === data.second && data.partial);
-      const value = nextRate(next.get(second-1), second, valid ? point.tokens : 0, !valid || partial);
+      const value = nextRate(next.get(second-1), second, valid ? point : null, !valid || partial);
       if (value) next.set(second, value);
     }
     rates = next;
@@ -271,13 +288,35 @@
     return ceiling;
   }
 
+  // Default to booked tokens across the visible range. Session counts
+  // cannot be summed across seconds because one session can report repeatedly.
+  function contribution(points, start, end, selected) {
+    const rows = new Map();
+    let total = 0, samples = 0, partial = false;
+    for (const p of points) {
+      if (p.second < start || p.second > end || (selected != null && p.second !== selected)) continue;
+      samples++;
+      partial ||= !!p.partial;
+      total += p.tokens;
+      for (const m of p.models || []) {
+        if (!(m.tokens > 0)) continue;
+        const key = JSON.stringify([m.source,m.model]);
+        const row = rows.get(key);
+        if (row) row.tokens += m.tokens;
+        else rows.set(key,{source:m.source,model:m.model,tokens:m.tokens,sessions:selected!=null?m.sessions:0});
+      }
+    }
+    return {rows:[...rows.values()].sort((a,b)=>b.tokens-a.tokens||String(a.model).localeCompare(String(b.model))),
+      total,samples,partial};
+  }
+
   function paint() {
-    if(!monitor?.isConnected || !active)return;
+    if(!monitor?.isConnected || !active || background)return;
     const find=s=>monitor.querySelector(s);
     const latest = snapshot && rates.get(displaySecond);
     const status = !snapshot ? '正在连接' : !latest ? '等待完整采样' :
       displaySecond>snapshot.second ? '等待采样 · 估算中' : latest.gap ? '部分来源 · 估算中' :
-      latest.idle ? '暂无新增' : '每秒更新';
+      latest.idle ? '暂无新增' : latest.calibrating ? '每秒更新 · 校准中' : '每秒更新';
     find('.studio-live-state').textContent=failure||status;
     showRate(find('.studio-readout strong'), latest?.rate ?? null);
     if(!snapshot){
@@ -290,7 +329,6 @@
     const second=pinned??hover??end;
     const points=snapshot.points;
     const point=points.find(p=>p.second===second);
-    const selected=point?.models||[];
     find('.studio-readout small').textContent=(failure||end>snapshot.second?'上次采样 ':'')+time(snapshot.second);
     const inspecting = pinned !== null || hover !== null;
     const rawDetail = find('.studio-raw-detail');
@@ -300,7 +338,13 @@
     rawDetail.textContent = inspecting ? time(second) + ' · ' + (Number.isFinite(point?.tokens)
       ? '本秒入账 ' + count.format(point.tokens) + ' Token' + (pointPartial?'（部分来源）':'')
       : second<snapshot.started?'尚未开启Boost':'缺少采样') + reading : '悬停或点选曲线可查看该秒实际入账';
-    find('.studio-model-time').textContent = ' · ' + time(second) + (point?' 实际入账':'') + (pointPartial?'（部分来源）':'');
+    const summary=contribution(points,start,end,inspecting?second:null);
+    const missing=summary.samples < end-Math.max(start,snapshot.started)+1;
+    const scope=inspecting?time(second):'近60秒';
+    const incomplete=inspecting?pointPartial:summary.partial||missing||snapshot.partial;
+    find('.studio-model-time').textContent=' · '+scope+(summary.samples
+      ? ' 实际入账 '+count.format(summary.total)+' Token'+(incomplete?'（部分采样）':'')
+      : ' 暂无采样');
     find('.studio-latest').hidden=pinned===null;
     const ceiling=drawChart(start,second,inspecting);
     find('.studio-cross').setAttribute('d','M'+10*(second-start)+' 0v110');
@@ -308,20 +352,17 @@
     find('.studio-ticks').innerHTML='<span>'+label(ceiling)+'</span><span>'+label(ceiling/2)+'</span><span>0</span>';
     const ticks=find('.studio-times').children;[start,start+30,end].forEach((t,i)=>ticks[i].textContent=time(t));
     const rows=find('.studio-rows');
-    const recent=new Map();
-    for(const p of points){
-      for(const m of p.models || [])recent.set(JSON.stringify([m.model,m.source]),{...m,tokens:0,sessions:0});
-    }
-    for(const m of selected) recent.set(JSON.stringify([m.model,m.source]),m);
-    if(!point || !recent.size){
-      rows.textContent=point?'本分钟暂无模型计量记录。':'此秒缺少采样。';
+    if(!summary.samples){
+      rows.textContent=inspecting?'此秒暂无采样。':'等待新的采样。';
+    }else if(!summary.rows.length){
+      rows.textContent=inspecting?'此秒没有新增入账。':'近60秒还没有模型入账。';
     }else{
-      rows.innerHTML=[...recent.values()].sort((a,b)=>b.tokens-a.tokens||String(a.model).localeCompare(String(b.model))).map(m=>{
-        const percent=point.tokens>0?clamp(m.tokens/point.tokens*100,0,100):0;
+      rows.innerHTML=summary.rows.map(m=>{
+        const percent=summary.total>0?clamp(m.tokens/summary.total*100,0,100):0;
         return '<div class="studio-model"><div class="studio-model-name"><b>'+escape(m.model||'未标注模型')+'</b><small>'+escape(m.source)+(m.sessions?' · '+count.format(m.sessions)+'个会话':'')+'</small></div><div class="studio-track" aria-hidden="true"><i style="width:'+percent+'%"></i></div><strong>'+count.format(m.tokens)+'</strong></div>';
       }).join('');
     }
-    find('.studio-feed-note').textContent='速率按日志入账量和上报间隔估算，含缓存Token。'+
+    find('.studio-feed-note').textContent='速率按各工具的入账间隔分别估算后相加，含缓存Token。'+
       ([...rates].some(([s,v])=>s>=start && v.gap)?'虚线表示采样不完整时的估算。':'')+
       (snapshot.sources?.length?'正在监听'+snapshot.sources.join('、')+'。':'');
   }
@@ -329,11 +370,12 @@
   // A slow response may span several ticks. Only advance the visual estimate,
   // never the raw snapshot or the last successful sampling time.
   function advanceEstimate() {
-    if (!active || document.hidden || !snapshot) return;
-    const next = nextRate(rates.get(displaySecond), displaySecond+1, 0, true);
+    if (!watching() || !snapshot) return;
+    const next = nextRate(rates.get(displaySecond), displaySecond+1, null, true);
     if (next) rates.set(displaySecond+1, next);
     displaySecond++;
     paint();
+    window.InfiniteDesktop?.update();
     if (next) estimateTimer=setTimeout(advanceEstimate,1000);
   }
 
@@ -344,38 +386,43 @@
   }
 
   async function poll() {
-    if(!active||document.hidden||request)return;
+    if(!watching() || request || !monitorId)return;
+    clearTimeout(timer);
     const controller=new AbortController();
     request=controller;
     const timeout=setTimeout(()=>controller.abort(),6000);
-    const began=performance.now();
+    const began=lastPoll=performance.now();
     try{
       const res=await fetch('/api/live?monitor='+monitorId+'&after='+(snapshot?.second??-1),{cache:'no-store',signal:controller.signal});
       if(!res.ok)throw Error();
       const data=await res.json();
       if(!Number.isFinite(data.second)||!Array.isArray(data.points))throw Error();
-      if(!active||request!==controller)return;
+      if(!watching()||request!==controller)return;
       clearTimeout(estimateTimer);
       updateRates(data);
       snapshot=data;failure='';
+      if(Number.isInteger(data.changeId))window.dispatchEvent(new CustomEvent('usage-change',{detail:data.changeId}));
       estimateTimer=setTimeout(advanceEstimate,1350);
-      window.dispatchEvent(new CustomEvent('boost-sample',{detail:data}));
+      if(active)window.dispatchEvent(new CustomEvent('boost-sample',{detail:data}));
     }catch{
-      if(active && request===controller){
+      if(watching() && request===controller){
         failure='采样中断 · 重连中';
-        window.dispatchEvent(new CustomEvent('boost-sample'));
+        if(active)window.dispatchEvent(new CustomEvent('boost-sample'));
       }
     }finally{
       clearTimeout(timeout);
       if(request===controller){
         request=null;paint();
-        if(active&&!document.hidden)timer=setTimeout(poll,failure?1000:Math.max(30,850-(performance.now()-began)));
+        window.InfiniteDesktop?.update();
+        if(watching())timer=setTimeout(poll,failure?1000:Math.max(30,850-(performance.now()-began)));
       }
     }
   }
 
   function sync() {
     if(!grip)return;
+    const models=typeof state!=="undefined"&&state.view==="models";
+    if(models!==watchingModels){watchingModels=models;syncStream();}
     if(!dragging && typeof prefs!=='undefined' && Number.isFinite(prefs.sidebarWidth) && prefs.sidebarWidth!==storedWidth)sidebarWidth(prefs.sidebarWidth);
     attachMonitor();
   }
@@ -405,26 +452,70 @@
     veil.style.setProperty('--veil-from',getComputedStyle(veil).opacity);
     active=on;
     root.dataset.boostPhase=on?'entering':'leaving';
-    if(root.dataset.motion==='off')finishTransition();
+    if(background || root.dataset.motion==='off')finishTransition();
     else{
       sceneTimer=setTimeout(()=>displayMode(on),on?550:leaveMs*.4);
       phaseTimer=setTimeout(finishTransition,on?enterMs:leaveMs);
     }
     toggle.setAttribute('aria-pressed',String(on));
     toggle.querySelector('.studio-mode-label').textContent=on?'退出Boost':'开启Boost';
-    pinned=null;hover=null;snapshot=null;failure='';
-    rates.clear();
+    pinned=null;hover=null;
     cancelAnimationFrame(rateReadout.frame);
     rateReadout.node=null;
-    window.dispatchEvent(new CustomEvent('boost-sample'));
-    if(on){
-      monitorId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
-      poll();
-    }else{
+    window.dispatchEvent(new CustomEvent('boost-sample',{detail:on?snapshot:null}));
+    syncStream();
+    window.InfiniteDesktop?.update();
+  }
+
+  // Both views need the very same time buckets. Only release the subscription
+  // when its last consumer goes away, including on a page reload.
+  function stopStream(){
+    if (monitorId) {
       cancel();
       fetch('/api/live/stop',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Infinite-Token':'1'},body:JSON.stringify({monitor:monitorId})}).catch(()=>{});
       monitorId=null;
+      snapshot=null;failure='';rates.clear();displaySecond=0;
     }
+  }
+
+  function syncStream(){
+    if(!active&&!floating&&!watchingModels){stopStream();return;}
+    if(!watching()){cancel();return;}
+    if(!monitorId)monitorId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+    poll();
+  }
+
+  function desktopMode(show, hidden){
+    if(floating===show && background===hidden)return;
+    floating=show;background=hidden;
+    if(hidden)finishTransition();
+    syncStream();
+    if(!hidden)paint();
+  }
+
+  // Only real arrivals identify active models. A decaying rate cannot identify one.
+  function desktopModels(){
+    const seen=new Map(), cutoff=Math.floor(Date.now()/1000)-60;
+    for(const point of snapshot?.points||[]){
+      if(point.second<=cutoff)continue;
+      for(const row of point.models||[]){
+        if(!row.source||!row.model||!(row.tokens>0))continue;
+        const key=JSON.stringify([row.source,row.model]);
+        seen.set(key,{source:row.source,model:row.model,second:point.second});
+      }
+    }
+    return [...seen.values()].sort((a,b)=>b.second-a.second);
+  }
+
+  function desktopReading(){
+    const latest = rates.get(displaySecond);
+    return {rate:formatRate(latest?.rate ?? null)};
+  }
+
+  function wake(){
+    // Hidden WebView2 timers may be coalesced. The host's one-second pulse
+    // keeps long polling alive without starting a second sampler.
+    if(floating && performance.now()-lastPoll>900)poll();
   }
 
   function init() {
@@ -438,18 +529,11 @@
     window.addEventListener('studio-preferences',()=>{
       if(root.dataset.motion==='off' && ['entering','leaving'].includes(root.dataset.boostPhase))finishTransition();
     });
-    document.addEventListener('visibilitychange',()=>{
-      if(document.hidden){cancel();return;}
-      if(active){
-        failure='正在恢复采样';
-        paint();
-        poll();
-      }
-    });
-    window.addEventListener('pagehide',cancel);
-    window.addEventListener('pageshow',()=>{if(active&&!request){clearTimeout(timer);poll();}});
+    document.addEventListener('visibilitychange',syncStream);
+    window.addEventListener('pagehide',stopStream);
+    window.addEventListener('pageshow',syncStream);
     sync();
   }
-  window.InfiniteBoost={sync,setActive,get active(){return active;}};
+  window.InfiniteBoost={sync,setActive,desktopMode,desktopReading,desktopModels,wake,get active(){return active;}};
   init();
 })();

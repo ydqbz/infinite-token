@@ -11,7 +11,16 @@ body{background:var(--bg);color:var(--bg-ink,var(--ink))}
 h1,.brand,.metric-label,th,.studio-live,.studio-toggle,.workspace strong,.metric-value,.metric-value.unknown,.ring b,.bar-date,.bar-value,.ticks,.num{font-family:var(--interface-font)}
 h1{font-weight:580;letter-spacing:-.035em}h2{font-weight:580}
 .panel,.lenspanel{background:var(--panel);color:var(--ink)}
-.brand{color:var(--bg-ink,var(--ink))}.brand img{flex:none}
+.brand{color:var(--bg-ink,var(--ink))}
+.brand-mark{flex:none;width:32px;height:31px;fill:var(--brand-dot,var(--accent-visible))}
+html[data-launch="waiting"]::after,.launch-canvas,.launch-title {
+  position:fixed;top:0;left:0;z-index:15000;user-select:none;
+}
+html[data-launch="waiting"]::after {content:"";inset:0;background:var(--bg)}
+html[data-launch] {scrollbar-color:var(--bg) var(--bg)}
+html[data-launch="playing"] .brand {visibility:hidden}
+.launch-canvas {width:100%;height:100%;touch-action:none}
+.launch-title {pointer-events:none;white-space:nowrap;transform-origin:0 0;line-height:1.18;color:var(--bg-ink)}
 .sidebar{color:var(--bg-ink,var(--ink));background:var(--bg);border-color:var(--line)}
 .nav-item{color:var(--bg-muted,var(--muted))}
 .nav-item:hover{color:var(--bg-ink,var(--ink));background:color-mix(in srgb,var(--accent) 7%,var(--bg))}
@@ -194,7 +203,7 @@ html[data-boost-phase="leaving"] .studio-sideglow {animation-play-state:paused}
 @keyframes studio-side-pulse {from {opacity:.24} to {opacity:1}}
 @media(min-width:611px){
   .sidebar{width:var(--studio-side)}main{margin-left:var(--studio-side)}
-  .studio-short-rail .brand{font-size:17px;gap:5px;padding:0}.studio-short-rail .brand img{width:28px}
+  .studio-short-rail .brand{font-size:17px;gap:5px;padding:0}.studio-short-rail .brand-mark{width:28px}
   .studio-icon-rail .sidebar{padding-inline:6px}.studio-icon-rail .sidebar .brand{justify-content:center}
   .studio-icon-rail .sidebar .brand span,.studio-icon-rail .workspace,.studio-icon-rail .sidebar .nav-label,.studio-icon-rail #check-update span:not(.icon),.studio-icon-rail #check-update small{display:none}
   .studio-icon-rail .nav-item{justify-content:center;padding-inline:0;gap:0}
@@ -212,8 +221,10 @@ html[data-boost-phase="leaving"] .studio-sideglow {animation-play-state:paused}
 @media(max-width:950px){.topbar .top-actions{margin-left:auto}.topbar .connection{display:none}}
 @media(max-width:610px){
   .studio-splitter{display:none}.topbar{min-height:75px}.studio-toggle{font-size:12px;min-height:30px;padding:0 7px}
-  .studio-toggle i{display:none}.sidebar nav{display:flex;flex-flow:row nowrap;overflow-x:auto;gap:3px;scrollbar-width:thin}
-  .sidebar .nav-item{flex:none;min-width:46px;padding:3px 5px}
+  .studio-toggle i{display:none}
+  .sidebar nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;overflow:visible}
+  .sidebar .nav-item{min-width:0;padding:3px 0;justify-content:center;font-size:11px}
+  .sidebar .nav-label{white-space:normal;line-height:1.2}
   .studio-live{padding:14px}.studio-model{gap:6px}
 }
 @container (max-width:290px){.studio-plotwrap{grid-template-columns:27px 1fr}.studio-times{margin-left:32px}.studio-model{grid-template-columns:1.1fr .75fr auto}}
@@ -227,3 +238,23 @@ html[data-reduced-motion=true] .studio-veil {display:none}
   html[data-boost-phase] .studio-frame {transition:none}
   html[data-boost-phase] .studio-sideglow {animation:none}
 }
+
+.session-split {list-style:none;padding:0;margin:8px 0;font-size:13px;line-height:1.55}
+.session-split li {white-space:normal;overflow-wrap:anywhere;padding:6px 0;border-top:1px solid var(--line)}
+.session-split b {display:block}
+.session-split li div {color:var(--muted);font-variant-numeric:tabular-nums}
+/* Leave room for the daily totals and update button on short desktops. */
+@media (min-width:611px) and (max-height:800px) {
+  .sidebar {padding-block:12px 8px}
+  .sidebar nav {margin-top:12px;gap:clamp(1px,calc(2vh - 12px),4px);scroll-padding-block:8px}
+  .sidebar .nav-item {height:clamp(32px,calc(7vh - 9px),42px);min-height:clamp(32px,calc(7vh - 9px),42px);padding-block:0}
+  .sidebar .nav-rule {margin-block:4px}
+  .sidebar .workspace {padding-block:7px 0;gap:2px}
+  .sidebar #check-update {padding-block:6px;margin-top:7px}
+  .sidebar nav::-webkit-scrollbar-thumb {background:var(--muted)}
+}
+@media (min-width:611px) and (max-height:550px) {
+  html .sidebar #today-summary {display:none}
+  .sidebar #check-update {margin-top:auto}
+}
+@media(max-width:390px){.sidebar nav{grid-template-columns:repeat(4,minmax(0,1fr))}}

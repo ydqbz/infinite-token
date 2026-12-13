@@ -1,0 +1,115 @@
+/* Keep percentages in a fixed column so tiny values and 100% are equally legible. */
+.costview {
+  container-type: inline-size;
+  --line:inherit;
+  --muted:inherit;
+  --flow-label: color-mix(in srgb, var(--ink) 25%, var(--muted));
+  --flow-cost: color-mix(in srgb, var(--ink) 30%, var(--accent-visible));
+  --flow-gap: 62px;
+  font-variant-numeric: tabular-nums;
+}
+.costview .lensgrid { align-items:start; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); }
+.costview .lenspanel { scroll-margin-top:12px; }
+.costview .sumstrip { background:var(--panel); align-items:center; }
+.costview .sumstrip>div { padding-inline:clamp(12px,2cqi,24px); }
+.costview .sumstrip small,.costview .lensaxis,.costview .lenslegend,.costview .detailcap,
+.costview .lensdescription,.costview .projtotal,.costview .modelchip small { color:var(--flow-label); }
+.costview .sumstrip .rscope { color:var(--ink); font-size:14px; margin-top:6px; gap:8px 14px; }
+.costview .rscope time { white-space:nowrap; }
+.costview .sumstrip .cnnum {
+  font-family:var(--interface-font); letter-spacing:-.03em;
+  font-size:clamp(20px,2.3cqi,30px); overflow-wrap:anywhere;
+}
+.costview .sumstrip + .panel { margin-top:16px; }
+.costview .lenspanel::before { display:none; }
+.flow-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+.flow-switch { display:flex; background:var(--quiet); border-radius:9px; padding:3px; }
+.flow-switch button {
+  padding:5px 15px; min-height:30px; font-size:13px; font-weight:500; color:var(--flow-label);
+  text-align:center; background:none; border:1px solid transparent;
+}
+.flow-switch button:hover { color:var(--ink); }
+.flow-switch button[aria-pressed=true] {
+  background:var(--panel); border-color:var(--line); color:var(--ink); font-weight:620;
+  box-shadow:0 1px 3px #0002;
+}
+.costview button:focus-visible, #flow-detail:focus-visible { outline:2px solid var(--accent-visible); outline-offset:2px; }
+.costview .lenslegend { margin-top:12px; gap:14px; flex-wrap:wrap; }
+.costview .lensaxis { margin-inline-end:calc(26px + var(--flow-gap)); font-size:12px; }
+.costview .lensrows { margin-bottom:10px; }
+.costview .projectrow { padding-block:12px; }
+.costview .projectrow:not([aria-pressed=true]):hover { background:var(--quiet); }
+.costview .projectrow[aria-pressed=true],.costview .modelchip[aria-pressed=true] {
+  border-color:var(--accent-visible); background:color-mix(in srgb,var(--accent) 10%,var(--panel));
+}
+.costview .projhead { gap:4px 12px; margin-bottom:10px; }
+.costview .projname { display:flex; align-items:center; gap:9px; line-height:1.45; }
+.costview .vendor-logo {
+  display:grid; place-items:center; width:24px; height:24px; flex:none;
+  background:#f5f5f7; border-radius:7px;
+}
+.costview .vendor-logo img { width:17px; height:17px; }
+.costview .projtotal { font-size:13px; font-family:var(--interface-font); overflow-wrap:anywhere; }
+.costview .lensbars {
+  margin-inline-end:var(--flow-gap); gap:0; height:36px; padding:0;
+  background:repeating-linear-gradient(to right,var(--line) 0 1px,transparent 1px 25%);
+  border-inline-end:1px solid var(--line);
+}
+.costview .lensbar { height:18px; }
+.costview .lensbar i { border-radius:0 4px 4px 0; }
+.costview .lensbar em {
+  left:100%; width:var(--flow-gap); padding-left:4px; color:var(--ink);
+  font:500 12px/1.25 var(--interface-font); text-align:right;
+}
+.costview .redbar em,.costview .modelchip[aria-pressed=true] span { color:var(--flow-cost); }
+.costview .modelchip small b { color:var(--ink); }
+.costview .modelchoice { grid-template-columns:repeat(auto-fit,minmax(min(100%,164px),1fr)); }
+.costview .modelchip { min-width:0; overflow-wrap:anywhere; text-align:start; }
+.costview .detailhead { gap:3px 16px; }
+.costview .detailhead strong { font:580 24px/1.25 var(--interface-font); letter-spacing:-.03em; overflow-wrap:anywhere; }
+.costview .lensdescription { line-height:1.55; }
+.costview .detailcap,.costview .sumstrip small,.costview .lenslegend { font-size:13px; }
+.costview .coststrip { height:6px; margin:18px 0 4px; }
+.costview .lenspad .table-wrap { margin-top:14px; }
+.costview .coststrip + .table-wrap { margin-top:4px; }
+.costview table { table-layout:fixed; }
+.costview th:nth-child(2) { width:30%; }
+.costview th:last-child { width:23%; }
+.costview td.num { white-space:normal; overflow-wrap:anywhere; }
+.costview td.num:last-child { text-wrap:balance; }
+.costview :is(th,td) { padding:10px 6px; color:var(--ink); border-color:var(--line); }
+.costview th { font-weight:500; color:var(--flow-label); background:transparent; }
+.costview :is(th,td):first-child { padding-left:0; overflow-wrap:anywhere; }
+.costview :is(th,td):last-child { padding-right:0; }
+.costview tr:last-child td { border-bottom:0; }
+.flow-source { display:flex; align-items:center; gap:8px; }
+.costview .tool-icon { width:21px; height:21px; flex:none; }
+.costview .tool-icon img { width:100%; height:100%; object-fit:contain; }
+.costview .flow-back { display:none; margin-left:auto; color:var(--flow-cost); padding:4px; min-height:30px; }
+@container (max-width:1040px) {
+  .costview .sumstrip { grid-template-columns:1fr 1fr; row-gap:16px; }
+  .costview .sumstrip>div:nth-child(3) { border-left:0; }
+  .costview .lenspad { padding:16px; }
+}
+@container (max-width:820px) {
+  .costview .lensgrid { grid-template-columns:minmax(0, 1fr); }
+  .costview .flow-back { display:block; }
+}
+@container (max-width:480px) {
+  .costview .sumstrip { column-gap:0; padding-block:12px; grid-template-columns:1.15fr 1fr; }
+  .costview .sumstrip .rscope { font-size:13px; align-items:flex-start; }
+  .costview .sumstrip .cnnum { font-size:clamp(16px,4.5cqi,20px); }
+  .costview .projhead { align-items:flex-start; flex-direction:column; }
+  .flow-switch button { padding-inline:10px; }
+  .costview :is(th,td) { padding-inline:4px; font-size:12px; }
+  .costview th:nth-child(2) { width:35%; }
+  .costview th:last-child { width:24%; }
+}
+@container (max-width:300px) {
+  .costview .sumstrip { grid-template-columns:minmax(0,1fr); }
+  .costview .sumstrip>div { border-left:0; }
+}
+@media(forced-colors:active) {
+  .costview button[aria-pressed=true] { outline:2px solid Highlight; outline-offset:-3px; }
+  .costview .lensbar i { background:CanvasText; forced-color-adjust:none; }
+}

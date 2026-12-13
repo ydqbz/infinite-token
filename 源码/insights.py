@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+import antigravity_quota
 from ledger import ZONE
 
 TAIL_BYTES = 768 * 1024
@@ -161,6 +162,14 @@ class Insights:
         self._files = {}
         self._observed = [public_window(r) for _, rows in self._retained.values() for r in rows]
         self._manual = []
+        self._ag_windows = []
+        self._ag_query = threading.Lock()
+        self._ag_last = -math.inf
+        self._ag_cache = ledger.directory / "antigravity-quota.json"
+        self._ag_panel = antigravity_quota.read_cache(self._ag_cache, time.time())
+        self._ag_state = "not-open" if antigravity_quota.app_paths() else "unavailable"
+        self._ag_warning = ""
+        self._ag_worker = None
         self._habits = None
 
     def _manual_rows(self):
@@ -186,6 +195,21 @@ class Insights:
             raise ValueError("手动额度记录读取失败。") from exc
 
     def save_quota(self, body):
+        if body == {"action": "antigravity-cli"}:
+            # Only an explicit POST can run the CLI. Background refresh stays
+            # local and offline, even after a successful interactive check.
+            if not self._ag_query.acquire(blocking=False):
+                raise ValueError("正在查询Antigravity额度。")
+            try:
+                if time.monotonic() - self._ag_last < CACHE_SECONDS:
+                    raise ValueError("请间隔20秒再查询官方额度。")
+                self._ag_last = time.monotonic()
+                rows = antigravity_quota.query()
+                with self.lock:
+                    self._ag_windows = rows
+            finally:
+                self._ag_query.release()
+            return self.quotas()
         provider, label = body.get("provider"), body.get("window")
         if not short_text(provider, 60) or not short_text(label, 60):
             raise ValueError("请输入订阅和额度窗口的名称")
@@ -335,6 +359,68 @@ class Insights:
         except OSError:
             self._warning += "额度缓存未能写入。"
 
+    def start_antigravity(self, stop_event):
+        """Launch from the desktop server only. Neither GET nor POST starts a local UI reader."""
+        with self.lock:
+            if self._ag_worker is not None:
+                return
+            self._ag_worker = threading.Thread(target=antigravity_quota.watch, name="AntigravityUsage",
+                                               args=(stop_event, self._ag_update), daemon=True)
+            self._ag_worker.start()
+
+    def _ag_update(self, state, rows):
+        with self.lock:
+            self._ag_state = state
+            if not rows:
+                return
+            if self._ag_panel and rows[0]["observedAt"] < self._ag_panel[0]["observedAt"]:
+                if rows[0]["origin"] == "ag-image":
+                    raise ValueError("已有更新的Antigravity额度快照。")
+                return
+            self._ag_panel = rows
+            try:
+                antigravity_quota.write_cache(self._ag_cache, rows)
+                self._ag_warning = ""
+            except OSError:
+                self._ag_warning = "Antigravity额度仅保留在当前进程，缓存写入失败。"
+
+    def save_antigravity_image(self, text, observed_at):
+        now = time.time()
+        if not number(observed_at, now):
+            raise ValueError("截图时间无效，请使用当前的用量截图。")
+        rows = antigravity_quota.parse_panel(text, observed_at, "ag-image")
+        if not rows:
+            raise ValueError("请截取包含Gemini模型、每周和5小时剩余百分比的完整用量面板。")
+        if not antigravity_quota.active_panel(rows, now):
+            raise ValueError("这张截图中的额度已过期，请重新截图。")
+        self._ag_update("cached", rows)
+        return self.quotas()
+
+    def _ag_records(self):
+        now = time.time()
+        rows = antigravity_quota.active_panel(self._ag_panel, now)
+        observed = rows[0]["observedAt"] if rows else None
+        state = self._ag_state
+        if rows and (state != "live" or now - observed > 30):
+            state = "cached"
+        elif not rows and state in ("cached", "live"):
+            state = "not-open"
+        # Keep UI and CLI sessions separate. The CLI may be logged into a
+        # different account, so never combine windows from different snapshots.
+        if self._ag_windows and (not rows or self._ag_windows[0]["observedAt"] >= observed):
+            rows = self._ag_windows
+        return rows, dict(state=state, observedAt=observed)
+
+    def _ag_summary(self):
+        # A subscription balance cannot be calculated from token volume or
+        # list-price cost. Expose confirmed usage separately from the windows.
+        today = dt.datetime.now(ZONE).date().isoformat()
+        with self.ledger.db() as db:
+            row = db.execute("""SELECT SUM(tokens),
+                    SUM(CASE WHEN cost IS NOT NULL THEN tokens ELSE 0 END), SUM(cost)
+                FROM events WHERE day=? AND source='Antigravity'""", (today,)).fetchone()
+        return dict(day=today, tokens=row[0] or 0, pricedTokens=row[1] or 0, cost=row[2] or 0)
+
     def quotas(self, force=False):
         with self.lock:
             if force or time.monotonic() - self._last_check >= CACHE_SECONDS:
@@ -348,9 +434,16 @@ class Insights:
                 self._manual = self._manual_rows()
             except ValueError as exc:
                 warning += str(exc)
-            records = [public_window(dict(r, origin="manual")) for r in self._manual] + self._observed
+            ag_rows, ag_status = self._ag_records()
+            warning += self._ag_warning
+            records = [public_window(dict(r, origin="manual")) for r in self._manual] + self._observed + ag_rows
+            try:
+                usage = self._ag_summary()
+            except (OSError, sqlite3.Error):
+                usage = None
             return dict(providers=list(dict.fromkeys([*BASE_PROVIDERS, *(r["provider"] for r in records)])),
-                        windows=records, checked=self._checked_at, warning=warning)
+                        windows=records, checked=self._checked_at, warning=warning,
+                        antigravity=dict(cli=bool(antigravity_quota.cli_path()), today=usage, app=ag_status))
 
     def habits(self, day=None, days=7, source="", model=""):
         if self.preferences.get().get("habitsEnabled") is False:

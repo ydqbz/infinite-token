@@ -60,6 +60,16 @@ class UpdateTests(unittest.TestCase):
         self.bytes = DATA
         self.manifest = f"{DIGEST}  Infinite-Token-v1.11.0-Windows-x64.zip\n".encode()
 
+    def test_local_preview_receives_matching_stable_release(self):
+        preview = UpdateManager(self.directory, "1.5.0-preview", None)
+        preview._open = self.open
+        self.releases = [release("1.4.3"), release("1.5.0-preview"), release("1.6.0", prerelease=True)]
+        self.assertEqual(preview._releases(), [])
+        stable = release("1.5.0")
+        self.releases.append(stable)
+        self.assertEqual(preview._releases(), [stable])
+        self.assertEqual(preview.status()["currentVersion"], "1.5.0-preview")
+
     def manager_for(self):
         def ready(path, version, sha):
             self.handoffs.append((path, version, sha))

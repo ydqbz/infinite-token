@@ -1,10 +1,11 @@
 "use strict";
 const presentation = {
  overview:"按天查看用量与折算费用",models:"按公司、工具和模型查看用量",projects:"查看所选日期的项目与会话",
- activity:"按日期回看活动记录",flow:"比较项目用量与费用，再查看模型构成",sources:"查看本机工具与计量覆盖范围",prices:"按使用日期查阅模型费率",feedback:"提交使用反馈或联系项目作者",
- quotas:"剩余额度、数据来源和下一次重置",habits:"查看常用时段与模型偏好",settings:"调整主题、动效与本机统计"
+ activity:"按日期回看活动记录",flow:"按模型或项目比较用量和折算费用",sources:"查看本机工具与计量覆盖范围",prices:"按使用日期查阅模型费率",feedback:"提交使用反馈或联系项目作者",
+ quotas:"剩余额度、数据来源和下一次重置",habits:"查看常用时段与模型偏好",settings:"调整主题、窗口与使用偏好"
 };
-const panels = {page:0,pageSize:14,source:"",vendor:"",family:"",priceModel:"",priceScope:"",search:"",flowDays:7,flowProject:null,flowModel:0};
+const panels = {page:0,pageSize:14,source:"",vendor:"",family:"",priceModel:"",priceScope:"",search:"",
+ flowDays:7,flowBy:"model",flowTopModel:null,flowProject:null,flowModel:null};
 function watermark(){
  const strokes=[];
  function curve(width,start=0,end=Math.PI*2){
@@ -142,35 +143,92 @@ function ensureFlow(d){
  });
 }
 const pct=n=>`${Number((n*100).toFixed(1))}%`;
+const flowModelKey=row=>JSON.stringify([row.company,row.model]);
+const flowCost=row=>esc(displayCost(row))+(partial(row)?"（小计）":"");
+
+function flowBars(row,totals){
+ const value=row.tokens/(totals.tokens||1),cost=row.cost/(totals.cost||1);
+ function bar(ratio,kind,label,text){
+  const width=Number.isFinite(ratio)?Math.max(0,Math.min(100,100*ratio)):0;
+  return `<span class="lensbar ${kind}" style="--pct:${width}%"><span class="sr-only">${label}</span><i></i><em>${esc(text)}</em></span>`;
+ }
+ return `<span class="lensbars">${bar(value,"","Token占比",pct(value))}${bar(cost,"redbar","费用占比",!covered(row)?"待计价":totals.cost>0?pct(cost):"—")}</span>`;
+}
+
+function flowItems(row){
+ const items=list(row?.items);
+ const priced=items.filter(v=>v.cost>0),sum=priced.reduce((a,v)=>a+v.cost,0);
+ const parts=sum?`<div class="coststrip">${priced.map(v=>`<span style="flex:${v.cost};background:${partColor(v.label)}" title="${esc(v.label)} ${pct(v.cost/sum)}"></span>`).join("")}</div>`:"";
+ return parts+table([["计费分项"],["Token",1],["折算费用",1]],items.map(v=>[
+  `<i class="part-key" style="background:${partColor(v.label)}"></i>${esc(v.label)}`,fmt(v.tokens),flowCost(v)
+ ]),"暂无用量分项。");
+}
+
+function flowDistribution(model,scope){
+ function details(key,title,name){
+  const page=listPage("flow-detail-"+key,scope,list(model[key]),title);
+  const rows=page.rows.map(v=>[name(v),fmt(v.tokens),flowCost(v)]);
+  return table([[title],["Token",1],["折算费用",1]],rows)+page.footer;
+ }
+ return details("sources","使用工具",s=>`<span class="flow-source"><span class="tool-icon">${sourceLogo(s)}</span>${esc(s.source)}</span>`)
+       +details("projects","项目与会话分类",p=>esc(p.project||"未归属项目"));
+}
+
+function flowProjectModels(selected,scope){
+ const page=listPage("flow-models",scope,list(selected.models),"流向模型");
+ const model=page.rows.find(v=>flowModelKey(v)===panels.flowModel)||page.rows[0];
+ const choices=page.rows.map(v=>`<button class="modelchip" data-flow-model="${esc(flowModelKey(v))}" aria-pressed="${v===model}"><span>${esc(v.model||"未知模型")}</span><small>${shortValue(v.tokens)}Token · <b>${flowCost(v)}</b></small></button>`).join("");
+ return `<div class="modelchoice">${choices}</div>${page.footer}${flowItems(model)}`;
+}
+
+function flowCount(groups,byModel){
+ if(byModel)return `${groups.length}个模型`;
+ const extra=groups.filter(g=>!g.project||["独立会话","未归属项目"].includes(g.project)).length;
+ return `${groups.length-extra}个项目`+(extra?`，另有${extra}类会话`:"");
+}
+
 function flow(d){
  ensureFlow(d);
- const data=flowState.data,timeRange=`<select id="flow-days" aria-label="流向统计周期">${[1,7,30,90,365].map(n=>`<option value="${n}" ${n===panels.flowDays?'selected':''}>${n===1?'所选日期':'近'+n+'天'}</option>`).join("")}</select>`;
- if(!data)return `<div class="panel panel-inner">${header("项目对比",timeRange)}<div class="empty">${flowState.error?`读取失败。${esc(flowState.error)} ${btn("重试",'data-action="flow-retry"',"tiny")}`:"正在读取所选周期…"}</div></div>`;
- const projects=list(data.projects),t=data.totals||{};
- const periodKey=JSON.stringify([data.start,data.date]);
- const page=listPage("flow-projects",periodKey,projects,"流向项目"),entries=page.rows;
- const selected=entries.find(p=>p.project===panels.flowProject)||entries[0];
- function dollars(r){return esc(displayCost(r))+(partial(r)?"（小计）":"");}
- const costLabel=partial(t)?"已计价小计":"API折算费用";
- const strip=`<div class="sumstrip"><div><small>累计Token</small><b class="cnnum">${fmt(t.tokens)}</b></div><div><small>${costLabel}</small><b class="cnnum">${dollars(t).replace("（小计）","")}</b></div><div><small>统计周期</small><div class="rscope">${esc(data.start)} 至 ${esc(data.date)}</div></div><div><small>覆盖项目</small><div class="rscope">${projects.length}个项目　${timeRange}</div></div></div>`;
- if(!selected)return `<div class="costview">${strip}<div class="panel empty">所选周期暂无项目用量。</div></div>`;
- function bar(ratio,klass,label){
-  const value=Number.isFinite(ratio)?Math.min(1,Math.max(0,ratio)):0;
-  return `<span class="lensbar ${klass} ${value>.85?"end":""}" style="--pct:${pct(value)}"><i></i><em>${esc(label)}</em></span>`;
- }
- const rows=entries.map(p=>{
-  const tokenShare=p.tokens/(t.tokens||1),costShare=p.cost/(t.cost||1);
-  return `<button class="projectrow" data-flow-project="${esc(p.project??"")}" aria-pressed="${p===selected}"><span class="projhead"><b class="projname">${esc(p.project||"未归属项目")}</b><span class="projtotal">${shortValue(p.tokens)}Token　${dollars(p)}</span></span><span class="lensbars">${bar(tokenShare,"",pct(tokenShare))}${bar(costShare,"redbar",covered(p)&&t.cost>0?pct(costShare):covered(p)?"—":"待计价")}</span></button>`;
+ const data=flowState.data,byModel=panels.flowBy==="model",label=byModel?"模型":"项目";
+ const timeRange=`<select id="flow-days" aria-label="流向统计周期">${[1,7,30,90,365].map(n=>`<option value="${n}" ${n===panels.flowDays?'selected':''}>${n===1?'所选日期':'近'+n+'天'}</option>`).join("")}</select>`;
+ if(!data)return `<div class="panel panel-inner">${header(label+"对比",timeRange)}<div class="empty">${flowState.error?`读取失败。${esc(flowState.error)} ${btn("重试",'data-action="flow-retry"',"tiny")}`:"正在读取所选周期…"}</div></div>`;
+ const groups=list(byModel?data.models:data.projects),t=data.totals||{},periodKey=JSON.stringify([data.start,data.date]);
+ const page=listPage(byModel?"flow-top-models":"flow-projects",periodKey,groups,"流向"+label);
+ const selected=page.rows.find(v=>byModel?flowModelKey(v)===panels.flowTopModel:v.project===panels.flowProject)||page.rows[0];
+ const strip=`<div class="sumstrip">
+   <div><small>累计Token</small><b class="cnnum">${fmt(t.tokens)}</b></div>
+   <div><small>${partial(t)?"已计价小计":"API折算费用"}</small><b class="cnnum">${esc(displayCost(t))}</b></div>
+   <div><small>统计周期</small><div class="rscope"><span><time>${esc(data.start)}</time> 至 <time>${esc(data.date)}</time></span></div></div>
+   <div><small>覆盖${label}</small><div class="rscope"><span>${flowCount(groups,byModel)}</span>${timeRange}</div></div>
+  </div>`;
+ const switcher=`<div class="flow-switch" role="group" aria-label="用量分类">
+   <button type="button" data-flow-by="model" aria-pressed="${byModel}">按模型</button>
+   <button type="button" data-flow-by="project" aria-pressed="${!byModel}">按项目</button>
+  </div>`;
+ const heading=`<div class="flow-heading"><h2>${label}占比</h2>${switcher}</div>`;
+ if(!selected)return `<div class="costview">${strip}<div class="panel panel-inner">${heading}<div class="empty">所选周期暂无用量。</div></div></div>`;
+ const title=p=>esc(byModel?p.model||"未知模型":p.project||"未归属项目");
+ const rows=page.rows.map(p=>{
+  const attr=byModel?`data-flow-top-model="${esc(flowModelKey(p))}"`:`data-flow-project="${esc(p.project??"")}"`;
+  return `<button class="projectrow" ${attr} aria-pressed="${p===selected}" aria-controls="flow-detail">
+   <span class="projhead"><b class="projname">${byModel?vendorLogo(p.company):""}<span>${title(p)}</span></b><span class="projtotal">${shortValue(p.tokens)}Token　${flowCost(p)}</span></span>
+   ${flowBars(p,t)}
+  </button>`;
  }).join("");
- const models=list(selected.models),modelPage=listPage("flow-models",JSON.stringify([periodKey,selected.project]),models,"流向模型");
- const m=modelPage.rows[panels.flowModel-modelPage.start]||modelPage.rows[0];
- const modelChoices=modelPage.rows.map((v,i)=>`<button class="modelchip" data-flow-model="${modelPage.start+i}" aria-pressed="${v===m}"><span>${esc(v.model||"未知模型")}</span><small>${shortValue(v.tokens)}Token · <b>${dollars(v)}</b></small></button>`).join("");
- const items=list(m?.items);
- const pricedSum=items.reduce((a,v)=>a+(v.cost||0),0);
- const parts=pricedSum?`<div class="coststrip">${items.filter(v=>v.cost>0).map(v=>`<span style="flex:${v.cost};background:${partColor(v.label)}" title="${esc(v.label)} ${pct(v.cost/pricedSum)}"></span>`).join("")}</div>`:"";
- const differential=100*(selected.cost/(t.cost||1)-selected.tokens/(t.tokens||1));
- const compare=covered(selected)&&t.cost>0?`，${partial(t)?"已计价费用":"费用"}占比比用量占比${differential>=0?"高":"低"}${Math.abs(differential).toFixed(1)}个百分点。`:"。";
- const right=`<div class="detailcap">项目明细</div><div class="detailhead"><h2>${esc(selected.project||"未归属项目")}</h2><strong>${dollars(selected)}</strong></div><p class="lensdescription">${shortValue(selected.tokens)}Token${compare}</p><div class="modelchoice">${modelChoices}</div>${modelPage.footer}${parts}${table([["计费分项"],["Token",1],["折算费用",1]],items.map(v=>[`<i class="part-key" style="background:${partColor(v.label)}"></i>${esc(v.label)}`,fmt(v.tokens),dollars(v)]),"暂无用量分项。")}`;
- return `<div class="costview">${strip}<div class="lensgrid"><section class="lenspanel"><div class="lenspad"><h2>项目占比</h2><div class="lenslegend"><span><i></i>Token占比</span><span><i class="costline"></i>${partial(t)?"已计价费用占比":"费用占比"}</span></div></div><div class="lensaxis">${[0,25,50,75,100].map(n=>`<span>${n}%</span>`).join("")}</div><div class="lensrows">${rows}</div>${page.footer}</section><section class="lenspanel"><div class="lenspad">${right}</div></section></div>${coverage(t)?`<p class="footnote">${esc(coverage(t))}</p>`:""}</div>`;
+ const scope=JSON.stringify([periodKey,byModel?flowModelKey(selected):selected.project]);
+ const delta=100*(selected.cost/(t.cost||1)-selected.tokens/(t.tokens||1));
+ const compare=covered(selected)&&t.cost>0?(Math.abs(delta)<.05?"用量和费用占比接近":`${partial(t)?"已计价费用":"费用"}占比较用量占比${delta>0?"高":"低"}${Math.abs(delta).toFixed(1)}个百分点`):"";
+ const right=`<div class="detailcap">${label}明细${byModel&&selected.company?" · "+esc(selected.company):""}<button class="link-btn flow-back" data-flow-back>返回列表</button></div>
+  <div class="detailhead"><h2>${title(selected)}</h2><strong>${flowCost(selected)}</strong></div>
+  <p class="lensdescription">${fmt(selected.tokens)}Token${compare?"，"+compare:""}。${esc(coverage(selected))}</p>
+  ${byModel?flowItems(selected)+flowDistribution(selected,scope):flowProjectModels(selected,scope)}`;
+ return `<div class="costview">${strip}<div class="lensgrid">
+  <section class="lenspanel flow-list"><div class="lenspad">${heading}
+   <div class="lenslegend"><span><i></i>Token占比</span><span><i class="costline"></i>${partial(t)?"已计价费用占比":"费用占比"}</span></div></div>
+   <div class="lensaxis" aria-hidden="true">${[0,25,50,75,100].map(n=>`<span>${n}%</span>`).join("")}</div>
+   <div class="lensrows">${rows}</div>${page.footer}
+  </section>
+  <section id="flow-detail" tabindex="-1" aria-label="${label}明细" class="lenspanel"><div class="lenspad">${right}</div></section>
+ </div>${coverage(t)?`<p class="footnote">${esc(coverage(t))}</p>`:""}</div>`;
 }
 function partColor(label){return /输出/.test(label)?"var(--accent-visible)":/读取/.test(label)?"#c7b69d":/写入/.test(label)?"#99b8b1":"#9fa4b4";}

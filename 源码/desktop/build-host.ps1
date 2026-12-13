@@ -17,7 +17,21 @@ try {
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $dest = Join-Path $bundle 'InfiniteToken.Window.exe'
 $icon = Join-Path (Split-Path -Parent $PSScriptRoot) 'icon.ico'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$dest" "/win32icon:$icon" "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.WinForms.dll')" (Join-Path $PSScriptRoot 'Window.cs')
+$assets = Join-Path (Split-Path -Parent $PSScriptRoot) 'web/assets'
+$logos = foreach ($name in @('codex','claude','antigravity','trae')) {
+    "/resource:$(Join-Path $assets ($name+'.png')),$name.png"
+}
+$metadata=Join-Path $env:WINDIR 'System32/WinMetadata'
+$refs=@('Foundation','Storage','Graphics','Globalization','Media')|ForEach-Object{"/reference:$(Join-Path $metadata "Windows.$_.winmd")"}
+foreach($name in 'System.Runtime.WindowsRuntime','System.Runtime','System.Runtime.InteropServices.WindowsRuntime','System.Threading.Tasks','System.Collections','System.IO'){
+    $dir=Join-Path $env:WINDIR "Microsoft.NET/assembly/GAC_MSIL/$name"
+    $ref=Get-ChildItem -LiteralPath $dir -Recurse -File -Filter "$name.dll" | Select-Object -First 1 -ExpandProperty FullName
+    if ($ref) { $refs+="/reference:$ref" }
+}
+$sources = 'MeterPalette.cs','MeterMenu.cs','QuotaScreenshot.cs','Window.cs','DesktopControls.cs','FloatingMeter.cs','StripReading.cs','MeterArtwork.cs'  | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$dest" "/win32icon:$icon" "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.WinForms.dll')" $refs $logos $sources
 if ($LASTEXITCODE -ne 0) { throw '桌面窗口编译失败' }
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Update.exe')" /reference:System.Web.Extensions.dll (Join-Path $PSScriptRoot 'UpdateWorker.cs')
 if ($LASTEXITCODE -ne 0) { throw '更新程序编译失败' }
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Antigravity.exe')" "/lib:$(Join-Path (Split-Path -Parent $compiler) 'WPF')" /reference:WindowsBase.dll /reference:UIAutomationClient.dll /reference:UIAutomationTypes.dll (Join-Path $PSScriptRoot 'AntigravityUsage.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Antigravity用量读取组件编译失败' }

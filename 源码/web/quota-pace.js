@@ -8,8 +8,10 @@ const QuotaPace = (() => {
   const history = new Map();
   const balances = new Map();
   let rates = new Map();
+  const recentActivity = new Map();
 
   function observe(next, reconnecting = false) {
+    recentActivity.clear();
     if (!next && reconnecting) {
       rates.clear();
       return;
@@ -32,7 +34,10 @@ const QuotaPace = (() => {
         if (Number.isFinite(m.tokens) && m.tokens > 0)
           totals.set(m.source, (totals.get(m.source) || 0) + m.tokens);
       }
-      history.set(p.second, {totals, partial:p.partial || (p.second === now && next.partial)});
+      const partial = p.partial || (p.second === now && next.partial);
+      history.set(p.second, {totals, partial});
+      if (!partial) for (const source of totals.keys())
+        recentActivity.set(source,Math.max(p.second,recentActivity.get(source)??0));
     }
     if (next.partial) return;
     // Missing samples are distinct from a recorded zero. Restart the speed
@@ -58,7 +63,9 @@ const QuotaPace = (() => {
       return null;
     }
     const actual = {value:row.remaining, basis:"snapshot"};
-    if (!snapshot?.sources.includes(row.provider) || row.remaining <= 0 ||
+    // The CLI account may differ from the App and quotas apply to model
+    // groups. Never decrement every pool for a single App request.
+    if (["agy","ag-app","ag-image"].includes(row.origin) || !snapshot?.sources.includes(row.provider) || row.remaining <= 0 ||
         row.observedAt > now || now - row.observedAt > maxAge) {
       balances.delete(key);
       return actual;
@@ -92,11 +99,12 @@ const QuotaPace = (() => {
     // Token counts have no universal conversion to a subscription percentage.
     // Without a rate, limit the visual hint and never infer exhaustion from it.
     const delta = measured ? active * row.ratePerSecond : active / 100;
-    const floor = measured ? 0 : Math.max(Math.min(.01, row.remaining), row.remaining - .25);
+    // Only the source can confirm 0%. A projection reaching it needs a new reading.
+    const floor = Math.max(Math.min(.01, row.remaining), measured ? 0 : row.remaining - .25);
     const value = Math.max(floor, state.reading.value - delta);
-    if (value < state.reading.value) {
+    if (value < state.reading.value || (measured && value === floor && !state.reading.atFloor)) {
       const basis = value.toFixed(2) === row.remaining.toFixed(2) ? "snapshot" : measured ? "rate" : "activity";
-      state.reading = {value, basis};
+      state.reading = {value, basis, atFloor:measured && value === floor};
     }
     return state.reading;
   }
@@ -107,8 +115,13 @@ const QuotaPace = (() => {
     if (row.observedAt > now + 5) return result("等待有效快照","快照时间晚于本机时间");
     if (now - row.observedAt > maxAge) return result("等待新快照","额度快照超过15分钟");
     if (row.remaining === 0) return result("额度已用完","最近快照余额为零",0);
+    if (row.origin === "agy") return result("仅显示快照","以CLI账号的额度为准");
+    if (row.origin === "ag-app" || row.origin === "ag-image") return result("仅显示快照","模型组共享额度，按来源记录显示");
     let speed = row.ratePerSecond, balance = row.remaining, note;
-    if (row.unit === "Token" && snapshot?.sources.includes(row.provider)) {
+    const monitored = snapshot?.sources.includes(row.provider);
+    const last = recentActivity.get(row.provider);
+    const idle = !monitored || last == null || now-last >= 25 || now-snapshot.second > 5;
+    if (row.unit === "Token" && monitored) {
       const rate = rates.get(row.provider);
       if (!rate || snapshot.second < now-5) return result("正在积累样本","等待同一工具的连续Token采样");
       speed = rate.speed;
@@ -118,12 +131,19 @@ const QuotaPace = (() => {
       note = "按快照余额及近"+rate.span+"秒本机"+row.provider+"用量估算";
     } else {
       if (!Number.isFinite(speed)) return result("正在积累样本","需要同一窗口内间隔至少1分钟的额度记录");
-      balance -= speed*Math.max(0,now-row.observedAt);
-      note = "按最近"+Math.round(row.rateSpan/60)+"分钟的"+row.unit+"余额变化估算";
+      if (speed > 0 && row.unit === "%") {
+        // Use the same per-source activity as the numeric readout. Elapsed
+        // wall time and another tool's requests cannot reduce this balance.
+        const reading = percent(row,now);
+        if (reading?.atFloor) return result("等待新快照","估算已接近零，以来源确认为准");
+        if (reading && reading.basis !== "activity") balance = reading.value;
+      }
+      note = "按最近"+Math.round(row.rateSpan/60)+"分钟的余额变化估算";
     }
     if (!(speed > 0)) return result("近期未见消耗","等待新的用量变化");
-    if (balance <= 0) return result("预计已用完","等待来源确认剩余额度",0);
+    if (balance <= 0) return result("等待新快照","估算已接近零，以来源确认为准");
     const seconds = Math.ceil(balance/speed);
+    if (idle) return {...result("约"+duration(seconds),"按此前速度估算，等待"+row.provider+"新用量",seconds), idle:true};
     if (row.resetAt && now+seconds >= row.resetAt) note += " · 预计先重置";
     return result("约"+duration(seconds),note,seconds);
   }

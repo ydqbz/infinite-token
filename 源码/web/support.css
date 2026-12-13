@@ -16,6 +16,9 @@
 }
 #check-update:hover,#check-update:focus-visible {color:#faf7f6}
 #check-update small {margin-left:auto;font:12px Consolas,monospace;color:#b9b9bd}
+#check-update small[title$="-preview"] {font:11px var(--interface-font);white-space:nowrap}
+#check-update #update-caption {white-space:nowrap}
+@media(min-width:801px){.studio-short-rail #check-update small[title$="-preview"]{display:none}}
 #content:has(> .feedback-layout) {container-type:inline-size}
 .feedback-layout {
   display:grid;

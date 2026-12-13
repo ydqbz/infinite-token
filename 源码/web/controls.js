@@ -42,10 +42,33 @@ function closeDrawer(){
  closing=true;d.classList.add("closing");
  closeTimer=setTimeout(()=>{if(d.open)d.close();},matchMedia("(prefers-reduced-motion: reduce)").matches?0:150);
 }
+// WebView can focus the first link when a native window is restored. Only
+// offer the skip link during keyboard traversal, including reverse Tab.
+function initSkipLink(){
+ const skip=document.querySelector("a.skip");
+ if(!skip)return;
+ document.addEventListener("keydown",e=>{
+  if(e.key!=="Tab"||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||document.querySelector("dialog[open]"))return;
+  const start=e.target===document.body||e.target===document.documentElement;
+  const back=e.shiftKey&&e.target===document.querySelector("#navigation button:not(:disabled)");
+  if(!(start&&!e.shiftKey)&&!back)return;
+  e.preventDefault();
+  skip.hidden=false;
+  skip.focus({preventScroll:true});
+ });
+ const hide=()=>{skip.hidden=true;};
+ skip.addEventListener("blur",hide);
+ window.addEventListener("blur",hide);
+ skip.addEventListener("click",e=>{
+  e.preventDefault();
+  $("main").focus({preventScroll:true});
+ });
+}
 function initControls(){
+ initSkipLink();
  const dialog=$("drawer"),handle=$("resize-drawer");
  redrawSize();
- get("/assets/source-icons.json").then(icons=>{extraIcons=icons||{};if(state.view==="sources")render();}).catch(()=>{});
+ get("/assets/source-icons.json").then(icons=>{extraIcons=icons||{};if(state.view==="sources"||state.view==="flow")render();}).catch(()=>{});
  prefsReady=get("/api/preferences").then(data=>{const valid=Object.fromEntries(Object.entries(data).filter(([k])=>!(k in prefs)));Object.assign(prefs,valid);
  if([14,28,56].includes(prefs.pageSize))panels.pageSize=prefs.pageSize;StudioInsights.apply();redrawSize();if(state.data)render();
  }).catch(()=>{});
@@ -83,8 +106,22 @@ function initControls(){
   if(k.historyPage!==undefined)panels.page=Number(k.historyPage);
   else if(k.tool!==undefined)panels.source=k.tool;
   else if(k.price!==undefined)panels.priceModel=k.price;
-  else if("flowProject" in k){panels.flowProject=k.flowProject;panels.flowModel=0;}
-  else if(k.flowModel!==undefined)panels.flowModel=Number(k.flowModel);
+  else if(k.flowBy)panels.flowBy=k.flowBy;
+  else if("flowBack" in k){
+   const row=document.querySelector('.flow-list [aria-pressed="true"].projectrow');
+   row?.focus({preventScroll:true});row?.scrollIntoView({block:"center"});return;
+  }
+  else if("flowProject" in k||"flowTopModel" in k){
+   if("flowProject" in k){panels.flowProject=k.flowProject;panels.flowModel=null;}
+   else panels.flowTopModel=k.flowTopModel;
+   render();
+   const detail=$("flow-detail");
+   if(detail?.querySelector(".flow-back")?.getClientRects().length){
+    detail.focus({preventScroll:true});detail.scrollIntoView({block:"start"});
+   }else if(detail?.getBoundingClientRect().top<0)detail.scrollIntoView({block:"start"});
+   return;
+  }
+  else if(k.flowModel!==undefined)panels.flowModel=k.flowModel;
   else if(k.action==="flow-retry")flowState.snapshot=null;
   else return;render();
  });
@@ -95,7 +132,7 @@ function initControls(){
  else if(e.target.id==="price-company"){panels.vendor=v;panels.family="";panels.priceModel="";}
  else if(e.target.id==="price-family"){panels.family=v;panels.priceModel="";}
  else if(e.target.id==="price-model")panels.priceModel=v;
- else if(e.target.id==="flow-days"){panels.flowDays=Number(v);panels.flowProject=null;panels.flowModel=0;}
+ else if(e.target.id==="flow-days"){panels.flowDays=Number(v);panels.flowProject=panels.flowTopModel=panels.flowModel=null;}
  else return;render();
  });
  document.addEventListener("input",e=>{if(e.target.id==="price-search"){panels.search=e.target.value;panels.priceModel="";render();}});

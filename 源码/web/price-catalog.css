@@ -54,3 +54,30 @@ html[data-motion="off"] .price-indicator { animation:none !important; }
  .pricing-page .price-picker {display:flex;}
  .price-tools select {min-width:0;max-width:100%;}
 }
+.model-sync {display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap;margin:0 0 14px}
+.model-sync span {flex:1;min-width:min(100%,150px);font-size:12px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere}
+.model-sync span:empty {display:none}
+.model-sync button {margin-left:auto;padding:7px 12px;min-height:32px;color:var(--accent-visible);border:1px solid var(--line);background:var(--tint-panel);border-radius:7px}
+.model-sync button:hover {border-color:var(--accent-visible)}
+.model-sync button:disabled {opacity:.7}
+.models-panel .view-actions select {max-width:100%}
+.models-panel .panel-header {flex-wrap:wrap;gap:12px}
+.models-panel {container-type:inline-size}
+@container (max-width:590px) {
+  .models-panel .table-wrap table,.models-panel .table-wrap tbody {display:block;min-width:0}
+  .models-panel thead {position:absolute;clip-path:inset(50%);height:1px;overflow:hidden}
+  .models-panel tbody tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
+  .models-panel tbody td {display:block;width:auto;min-width:0;border:0;text-align:left;padding:0;overflow-wrap:anywhere;white-space:normal}
+  .models-panel tbody td:first-child {grid-column:1/-1;font-weight:600}
+  .models-panel tbody td:first-child button {text-align:left;white-space:normal}
+  .models-panel tbody td:nth-child(2),.models-panel tbody td:nth-child(3) {font-size:12px;color:var(--muted)}
+  .models-panel tbody td.num::before {display:block;font-size:11px;color:var(--muted);margin:4px 0}
+  .models-panel tbody td:nth-child(4)::before {content:"Token"}
+  .models-panel tbody td:nth-child(5)::before {content:"API折算费用"}
+}
+
+.price-gap {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
+  background:var(--quiet);padding:12px 14px;border-left:3px solid var(--accent-visible);
+  margin-block:12px;color:var(--muted);font-size:13px;line-height:1.6}
+.price-gap strong {font-size:14px;color:var(--ink)}
+.price-gap .tiny {color:var(--accent-visible)}

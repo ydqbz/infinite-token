@@ -41,6 +41,37 @@ GOOGLE_FIELDS = ("input", "output", "cached")
 OPENAI_MODEL = re.compile(r"gpt-\d[a-z0-9]*(?:\.\d+)?(?:-[a-z0-9]+)*")
 OPENAI_DOCS = "https://developers.openai.com/api/docs/models/"
 OPENAI_STANDARD = "openai-standard-v1"
+GEMINI_MODEL = re.compile(r"gemini-\d+(?:\.\d+)?(?:-[a-z0-9]+)+")
+GEMINI_NON_TEXT = re.compile(r"-(?:audio|image|live|tts|transcribe|embedding|video)(?:-|$)")
+GEMINI_STANDARD = "gemini-standard-v1"
+CLAUDE_MODEL = re.compile(r"claude-([a-z]+)-(\d{1,3})(?:-(\d{1,3}))?(?:-(\d{8}))?")
+CLAUDE_STATUS = "https://platform.claude.com/docs/en/about-claude/model-deprecations"
+CLAUDE_STANDARD = "claude-standard-v1"
+DEEPSEEK_MODEL = re.compile(r"deepseek-[a-z0-9]+(?:[-.][a-z0-9]+)*")
+DEEPSEEK_STANDARD = "deepseek-peak-v1"
+
+
+def canonical_model(model):
+    """Normalize only the Gemini API resource prefix. Keep version suffixes intact."""
+    if isinstance(model, str) and model.startswith("models/") and GEMINI_MODEL.fullmatch(model[7:]):
+        return model[7:]
+    return model
+
+
+def provider_for(model):
+    """A vendor hint can trigger a public catalog refresh, never establish a price."""
+    model = canonical_model(model)
+    if not isinstance(model, str) or len(model) > 100:
+        return ""
+    if OPENAI_MODEL.fullmatch(model):
+        return "OpenAI"
+    if GEMINI_MODEL.fullmatch(model):
+        return "Google"
+    if re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*", model):
+        return "Anthropic"
+    if DEEPSEEK_MODEL.fullmatch(model):
+        return "DeepSeek"
+    return ""
 
 
 def _seed():
@@ -162,7 +193,8 @@ def _restore_row(row, seed, earliest=SNAPSHOT):
         return None
     result = dict(seed, **{key: row[key] for key in fields}, checked=date, long=long, threshold=threshold)
     if seed.get("peak"):
-        if not _valid_rates(row.get("peak"), fields):
+        if (not _valid_rates(row.get("peak"), fields) or row["peak"]["cached"] is None
+                or row["cached"] is None):
             return None
         result["peak"] = {k:row["peak"][k] for k in fields}
     return result
@@ -174,16 +206,49 @@ def _openai_schema(model):
                 url=URLS["OpenAI"], basis="标准API文本Token等值", discovered=OPENAI_STANDARD)
 
 
+def _gemini_schema(model):
+    if not GEMINI_MODEL.fullmatch(model) or GEMINI_NON_TEXT.search(model):
+        return None
+    return dict(dict.fromkeys(LABELS), model=model, title=model, company="Google",
+                url=URLS["Google"] + "#" + model, basis="标准API文本Token等值",
+                discovered=GEMINI_STANDARD)
+
+
+def _claude_schema(model):
+    match = CLAUDE_MODEL.fullmatch(model)
+    if not match:
+        return None
+    family, major, minor, _ = match.groups()
+    title = "Claude " + family.capitalize() + " " + major + ("." + minor if minor else "")
+    return dict(dict.fromkeys(LABELS), model=model, title=title, company="Anthropic",
+                url=URLS["Anthropic"], basis="标准API文本Token等值", discovered=CLAUDE_STANDARD)
+
+
+def _deepseek_schema(model):
+    return dict(dict.fromkeys(LABELS), model=model, title=model, company="DeepSeek",
+                url=URLS["DeepSeek"], basis="标准API文本Token等值", discovered=DEEPSEEK_STANDARD,
+                threshold=None, long=None, peak=dict.fromkeys(GOOGLE_FIELDS))
+
+
 def _restore_catalog_row(row, seeds, earliest=SNAPSHOT):
     model = row.get("model") if isinstance(row, dict) else None
     if not isinstance(model, str):
         return None
     schema = seeds.get(model)
     if schema is None:
-        if (row.get("discovered") != OPENAI_STANDARD or len(model) > 100 or
-                not OPENAI_MODEL.fullmatch(model)):
+        if len(model) > 100:
             return None
-        schema = _openai_schema(model)
+        kind = row.get("discovered")
+        if kind == OPENAI_STANDARD and OPENAI_MODEL.fullmatch(model):
+            schema = _openai_schema(model)
+        elif kind == GEMINI_STANDARD:
+            schema = _gemini_schema(model)
+        elif kind == CLAUDE_STANDARD:
+            schema = _claude_schema(model)
+        elif kind == DEEPSEEK_STANDARD and DEEPSEEK_MODEL.fullmatch(model):
+            schema = _deepseek_schema(model)
+        if not schema:
+            return None
     return _restore_row(row, schema, earliest)
 
 
@@ -316,6 +381,7 @@ class RateBook:
         self.lookup = lru_cache(maxsize=8192)(self._lookup)
 
     def _lookup(self,model,day):
+        model = canonical_model(model)
         latest = self.latest.get(model)
         if latest is None:
             return None
@@ -350,7 +416,7 @@ class RateBook:
 
 
 def quote(event, catalog):
-    model = event.get("model")
+    model = canonical_model(event.get("model"))
     row = next((r for r in catalog if r["model"] == model), None)
     return quote_row(event, row)
 
@@ -543,54 +609,199 @@ def _discover_openai(document, records):
     return candidates, len(rows.keys() - known - candidates.keys())
 
 
+CLAUDE_HEADER = ("Model", "Base input tokens", "5m cache writes", "1h cache writes",
+                 "Cache hits and refreshes", "Output tokens")
+
+
+def _claude_rows(text):
+    section = _table(text, "## Model pricing", CLAUDE_HEADER)
+    rows = {}
+    for cells in section:
+        name = re.sub(r" \(\[limited availability\]\(https://support\.claude\.com/[^()]+\)\)$", "", cells[0])
+        if name.startswith("Claude "):
+            rows.setdefault(name, []).append(cells)
+    return rows
+
+
+def _claude_band(rows, title):
+    """All rows for this model must be either flat or an explicit pair of bands."""
+    names = [key for key in rows if key == title or key.startswith(title + " (")]
+    if names == [title]:
+        return None, names
+    for name in names:
+        match = re.fullmatch(re.escape(title) + r" \(for prompts up to (\d{1,3}(?:,\d{3}){1,2}|\d{1,9}) tokens\)", name)
+        if match:
+            over = title + " (for prompts over " + match[1] + " tokens)"
+            threshold = int(match[1].replace(",", ""))
+            if threshold and set(names) == {name, over}:
+                return threshold, [name, over]
+    raise ValueError("Claude价目缺失或上下文档位不完整")
+
+
 def _anthropic(text, row):
-    header = ("Model", "Base input tokens", "5m cache writes", "1h cache writes",
-              "Cache hits and refreshes", "Output tokens")
-    lines = _table(text, "## Model pricing", header)
+    rows = _claude_rows(text)
+    threshold, names = _claude_band(rows, row["title"])
+    if threshold != row["threshold"]:
+        raise ValueError("Claude上下文档位变动")
     def values(name):
-        cells, = [c for c in lines if c[0] == name and len(c) == len(header)]
+        cells, = rows[name]
+        if len(cells) != len(CLAUDE_HEADER):
+            raise ValueError("Claude价目列数变动")
         return dict(zip(CLAUDE_FIELDS, map(_dollars, cells[1:])))
-    name = row["title"]
-    if row["threshold"]:
-        return values(name + " (for prompts up to 100,000 tokens)"), values(name + " (for prompts over 100,000 tokens)")
-    return values(name), None
+    return values(names[0]), values(names[1]) if threshold else None
 
 
-def _google(text, row):
-    # Read only the paid cell of the Standard tab within the exact model section.
-    matching = re.search(r'(?m)^## [^\n]+\{\% id="' + re.escape(row["model"]) + r'" \%\}\s*$', text)
-    if not matching:
-        raise ValueError("找不到模型段落")
-    section = re.split(r"(?m)^## ", text[matching.end():], maxsplit=1)[0]
-    standard = section.split('{% tab title="Standard" %}', 1)[1]
+def _discover_claude(document, known):
+    # Public price labels alone don't identify an API model, particularly dated
+    # versions. Only accept a unique ID also present in Anthropic's model list.
+    try:
+        rows = _claude_rows(document)
+    except ValueError:
+        return {}, 0
+    try:
+        status = _table(_fetch(CLAUDE_STATUS), "## Model status",
+                        ("API model name", "Current state", "Deprecated", "Tentative retirement date"))
+    except (OSError, ValueError, HTTPException):
+        return {}, 1
+    by_title = {}
+    for cells in status:
+        if len(cells) != 4 or cells[1] not in ("Active", "Deprecated"):
+            continue
+        model = cells[0].strip("\x60")
+        schema = _claude_schema(model) if len(model) <= 100 else None
+        if schema:
+            by_title.setdefault(schema["title"], []).append(schema)
+    discovered = {}
+    unresolved = 0
+    for title, matches in by_title.items():
+        if any(row["model"] in known for row in matches):
+            continue
+        if len(matches) != 1:
+            unresolved += 1
+            continue
+        try:
+            threshold, _ = _claude_band(rows, title)
+        except ValueError:
+            unresolved += 1
+            continue
+        schema = matches[0]
+        discovered[schema["model"]] = dict(schema, threshold=threshold)
+    return discovered, unresolved
+
+
+def _google_sections(text):
+    sections = {}
+    for chunk in re.split(r"(?m)^## ", text)[1:]:
+        title, _, body = chunk.partition("\n")
+        match = re.fullmatch(r'Gemini [^{}\n]+\{% id="([^"]+)" %\}\s*', title)
+        if match and len(match[1]) <= 100 and _gemini_schema(match[1]):
+            sections.setdefault(match[1], []).append(body)
+    return sections
+
+
+def _google_paid_columns(section):
+    # Constrain extraction to a single Standard tab and its first table. Never
+    # borrow prices from free, batch, audio or storage cells.
+    _, standard = section.split('{% tab title="Standard" %}')
     standard = re.split(r"{% (?:/tab %}|tab title=)", standard, maxsplit=1)[0]
     table, end, _ = standard.partition("{% /table %}")
     header = r"\* Feature\s+\* Free Tier\s+\* Paid Tier, per 1M tokens in USD\s+---"
     if not end or not re.search(header, table):
         raise ValueError("官网计费单位变动")
-    ranks = {}, {}
     groups = re.split(r"(?m)^ *---\s*$", table)
     for key, prefix in (("input", "Input price"), ("output", "Output price"), ("cached", "Context caching price")):
-        group, = [g for g in groups if re.match(r"^\s*\* "+prefix+r"(?:\s*\([^\n]*\))?\s*\n", g)]
+        group, = [g for g in groups if re.match(r"^\s*\* "+prefix+
+                  r"(?: *\((?:including thinking tokens|text(?:, (?:image|video|audio))*)\))? *\n", g)]
         columns = re.split(r"(?m)^ *\* ", group.strip())
         if len(columns) != 4:
             raise ValueError("Google价目列数变动")
-        paid = [line.strip() for line in columns[-1].splitlines() if line.strip()]
-        if row["threshold"]:
-            for index, operator in enumerate(("<=", ">")):
-                match = re.fullmatch(r"\$(\d+(?:\.\d+)?), prompts " + operator + r" 200k(?: tokens)?", paid[index])
-                if not match:
-                    raise ValueError("Google上下文档位变动")
-                ranks[index][key] = float(match.group(1))
-        else:
-            match = re.fullmatch(r"\$(\d+(?:\.\d+)?)(?: \(text(?: / image / video(?: / audio)?)?\))?", paid[0])
-            if not match or any("prompt" in x.lower() for x in paid):
+        paid = []
+        for line in columns[-1].splitlines():
+            line = line.strip()
+            if not line or re.fullmatch(r"\$\d+(?:\.\d+)? \(audio\)", line):
+                continue
+            if key == "cached" and (line.startswith("Implicit caching only ") or
+                    re.match(r"^\$\d+(?:\.\d+)? / 1,000,000 tokens per hour \(storage price\)", line)):
+                continue
+            paid.append(line)
+        yield key, paid
+
+
+def _google_date(value):
+    # GUI users may have a non-English Windows locale.
+    months = "January February March April May June July August September October November December".split()
+    month, day, year = value.split()
+    return dt.date(int(year), months.index(month) + 1, int(day.rstrip(",")))
+
+
+def _google_prices(section, day):
+    ranks = {}, {}
+    terms = set()
+    for key, paid in _google_paid_columns(section):
+        if len(paid) == 1:
+            match = re.fullmatch(r"(\$\d+(?:\.\d+)?)(?: \(text(?: / image / video(?: / audio)?)?\))?", paid[0])
+            if not match:
                 raise ValueError("Google文本费率变动")
-            ranks[0][key] = float(match.group(1))
-    return ranks[0], ranks[1] or None
+            terms.add((None,))
+            ranks[0][key] = _dollars(match[1])
+            continue
+        if len(paid) != 2:
+            raise ValueError("Google价目分档不明确")
+        if "through " in paid[0]:
+            # Temporary promotional prices need two matching, contiguous dates.
+            periods = [re.fullmatch(r"(\$\d+(?:\.\d+)?) " + word + r" ([A-Za-z]+ \d{1,2}, \d{4})\.", line)
+                       for word, line in zip(("through", "starting"), paid)]
+            if not all(periods):
+                raise ValueError("Google限时价格区间不明确")
+            end, start = (_google_date(match[2]) for match in periods)
+            if (start - end).days != 1:
+                raise ValueError("Google限时价格日期不连续")
+            terms.add((None, end))
+            period = periods[0] if day <= end.isoformat() else periods[1]
+            ranks[0][key] = _dollars(period[1])
+            continue
+        for index, operator in enumerate(("<=", ">")):
+            match = re.fullmatch(r"(\$\d+(?:\.\d+)?), prompts " + operator + r" ([1-9]\d{0,5})[kK](?: tokens)?", paid[index])
+            if not match:
+                raise ValueError("Google上下文档位变动")
+            terms.add((int(match[2]) * 1000,))
+            ranks[index][key] = _dollars(match[1])
+    if len(terms) != 1:
+        raise ValueError("Google输入、输出、缓存档位不一致")
+    return terms.pop()[0], ranks[0], ranks[1] or None
 
 
-def _deepseek(text, row):
+def _google(text, row):
+    section, = _google_sections(text).get(row["model"], ())
+    threshold, short, long = _google_prices(section, row.get("checked", SNAPSHOT))
+    if threshold != row["threshold"]:
+        raise ValueError("Google上下文档位变动")
+    return short, long
+
+
+def _discover_google(document, known, day):
+    discovered = {}
+    unresolved = 0
+    for model, bodies in _google_sections(document).items():
+        if model in known:
+            continue
+        try:
+            section, = bodies
+            intro = section.split("{% tab ", 1)[0]
+            # A section anchor is not necessarily the model ID. Verify the
+            # exact code-formatted model link in the same section.
+            links = re.findall(r"\[\x60([a-z0-9.-]+)\x60\]\(/docs/models/([^)]+)\)", intro)
+            if links != [(model, model)]:
+                raise ValueError("Google模型标识不一致")
+            threshold, _, _ = _google_prices(section, day)
+        except ValueError:
+            unresolved += 1
+            continue
+        discovered[model] = dict(_gemini_schema(model), threshold=threshold)
+    return discovered, unresolved
+
+
+def _deepseek_table(text):
     # Read only the official model table, validating both exact model column and time rule.
     table = re.search(r"<table\b[^>]*>(.+?)</table>",text,re.S)
     if not table or "01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays" not in text:
@@ -599,15 +810,32 @@ def _deepseek(text, row):
     for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>",table[1],re.S):
         cells = re.findall(r"<td\b[^>]*>(.*?)</td>",tr,re.S)
         rows.append([unescape(re.sub(r"<[^>]*>", "",cell)).strip() for cell in cells])
-    if rows[0] != ["MODEL","deepseek-flash(1)","deepseek-v4-pro"] or ["MODEL VERSION","DeepSeek-V4.1-Flash-1017","DeepSeek-V4-Pro-0813"] not in rows:
-        raise ValueError("DeepSeek版本或列顺序变动")
+    if not rows or not rows[0] or rows[0][0] != "MODEL":
+        raise ValueError("找不到DeepSeek模型表")
+    models = [re.sub(r"\(\d+\)$", "", label) for label in rows[0][1:]]
+    versions, = [r[1:] for r in rows if r and r[0] == "MODEL VERSION"]
+    if (not models or len(set(models)) != len(models) or len(versions) != len(models)
+            or any(len(m) > 100 or not DEEPSEEK_MODEL.fullmatch(m) for m in models)
+            or any(not re.fullmatch(r"DeepSeek-[A-Za-z0-9.-]+", version) for version in versions)):
+        raise ValueError("DeepSeek版本或列数变动")
+    return rows, models, versions
+
+
+def _deepseek(text, row):
+    rows, models, versions = _deepseek_table(text)
+    column = models.index(row["model"])
+    if row["model"] == "deepseek-flash" and versions[column] != "DeepSeek-V4.1-Flash-1017":
+        raise ValueError("DeepSeek Flash版本变动")
     off,peak = {},{}
     for label,key in [("1M INPUT TOKENS(CACHE HIT)","cached"),("1M INPUT TOKENS(CACHE MISS)","input"),("1M OUTPUT TOKENS","output")]:
         pos, = [i for i,r in enumerate(rows) if label in r]
-        if rows[pos][-3]!="OFF-PEAK" or rows[pos+1][0]!="PEAK":
+        prices = rows[pos][rows[pos].index(label)+1:]
+        peak_prices = rows[pos+1]
+        if (len(prices) != len(models)+1 or len(peak_prices) != len(prices)
+                or prices[0] != "OFF-PEAK" or peak_prices[0] != "PEAK"):
             raise ValueError("DeepSeek峰谷表头变动")
-        off[key]=_dollars(rows[pos][-2])
-        peak[key]=_dollars(rows[pos+1][1])
+        off[key] = _dollars(prices[column+1])
+        peak[key] = _dollars(peak_prices[column+1])
     return off,peak
 
 
@@ -625,10 +853,25 @@ def _refresh_company(company, records, day):
         missing_ids = {r["model"] for r in records if r.get("discovered")} - _openai_rows(document).keys()
         unresolved += len(missing_ids)
         records = [r for r in records if not r.get("discovered")] + list(discovered.values())
+    else:
+        known = {r["model"] for r in records if not r.get("discovered")}
+        previous = {r["model"] for r in records if r.get("discovered")}
+        if company == "Google":
+            discovered, unresolved = _discover_google(document, known, day)
+        elif company == "Anthropic":
+            discovered, unresolved = _discover_claude(document, known)
+        else:
+            try:
+                _, models, _ = _deepseek_table(document)
+            except ValueError:
+                return {}, "DeepSeek无法核实峰谷价目表"
+            discovered = {model:_deepseek_schema(model) for model in models if model not in known}
+        unresolved = max(unresolved, len(previous - discovered.keys()))
+        records = [r for r in records if r["model"] in known] + list(discovered.values())
     changed = {}
     for row in records:
         try:
-            short, long = PARSERS[company](document, row)
+            short, long = PARSERS[company](document, dict(row, checked=day))
             fields = set(CLAUDE_FIELDS if company == "Anthropic" else GOOGLE_FIELDS)
             if company == "OpenAI":
                 fields = set(OPEN_FIELDS if row["threshold"] else OPEN_FIELDS[:3])

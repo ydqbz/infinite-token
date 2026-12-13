@@ -43,7 +43,7 @@ class Preferences:
                 raise ValueError("报告筛选项无效")
             if key == "sidebarWidth" and (type(value) is not int or not 68 <= value <= 320):
                 raise ValueError("侧栏宽度须在68至320像素之间")
-            if key in ("habitsEnabled","reduceMotion") and type(value) is not bool:
+            if key in ("habitsEnabled","reduceMotion","codexWeeklyOnly") and type(value) is not bool:
                 raise ValueError("开关选项无效")
             if key in ("themeBg","themePanel","themeAccent") and (
                 not isinstance(value,str) or len(value)!=7 or value[0]!="#" or

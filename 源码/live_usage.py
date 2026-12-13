@@ -1,4 +1,4 @@
-"""Per-observation-second metering for active, uncompressed Codex and Claude JSONL files.
+"""Per-observation-second metering for Codex, Claude Code and Antigravity.
 
 The persistent ledger remains authoritative for usage days and pricing. The live
 view follows append offsets only while the local interface is asking for them.
@@ -17,7 +17,8 @@ from pathlib import Path
 import adapters
 import source_paths
 
-SOURCES = ("Codex", "Claude Code")
+LOG_SOURCES = ("Codex", "Claude Code")
+SOURCES = (*LOG_SOURCES, "Antigravity")
 DISCOVERY_INTERVAL = 8
 HOT_AGE = 300
 BASELINE_BYTES = 512 * 1024
@@ -34,12 +35,16 @@ SEEN_LIMIT = 32768
 def default_roots(directory):
     codex = Path(os.environ.get("CODEX_HOME") or Path.home()/".codex")
     claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()/".claude")
-    roots = {"Codex": [codex/"sessions"], "Claude Code": [claude/"projects"]}
+    roots = {"Codex": [codex/"sessions"], "Claude Code": [claude/"projects"],
+             "Antigravity": list(adapters.antigravity_roots())}
     for source, paths in source_paths.read_roots(directory).items():
         if source not in roots:
             continue
         for name in paths:
             path = Path(name)
+            if source == "Antigravity":
+                roots[source].append(path)
+                continue
             child = path / ("sessions" if source == "Codex" else "projects")
             roots[source].append(child if child.is_dir() else path)
     return roots
@@ -189,7 +194,8 @@ class Cursor:
 
 
 class LiveUsage:
-    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic, on_usage=None):
+        self.on_usage = on_usage
         self.directory = Path(directory)
         self.config = roots
         self.clock = clock
@@ -210,6 +216,8 @@ class LiveUsage:
         self.partial = False
         self.bytes_read = 0
         self.rotation = 0
+        self.ag = adapters.AntigravityTail()
+        self.changed = set()
 
     def stop(self):
         with self.lock:
@@ -221,7 +229,7 @@ class LiveUsage:
         present = set()
         known_dirs = set()
         direct_files = set()
-        for source in SOURCES:
+        for source in LOG_SOURCES:
             for root in self.roots.get(source, []):
                 root = Path(root)
                 if root.is_file():
@@ -303,6 +311,13 @@ class LiveUsage:
             self.seen.popitem(last=False)
         return max(0, total-old)
 
+    def _record(self, bucket, source, path, event, added):
+        model = event["model"]
+        group = bucket.setdefault((source, model), [0, set()])
+        group[0] += added
+        group[1].add(event["session"])
+        self.changed.add((source, path, model))
+
     def _consume(self, cursor, line, bucket):
         try:
             pair = cursor.decode(line, self.started if bucket is not None else None)
@@ -312,10 +327,7 @@ class LiveUsage:
             continuation = cursor.baselined and cursor.source == "Claude Code" and event["key"] in self.seen
             added = self._remember(event, alias)
             if bucket is not None and added and (continuation or (_seconds(event["ts"]) or 0) >= int(self.started)):
-                key = cursor.source, event["model"]
-                group = bucket.setdefault(key, [0, set()])
-                group[0] += added
-                group[1].add(event["session"])
+                self._record(bucket, cursor.source, cursor.path, event, added)
         except (ValueError, UnicodeError, KeyError, TypeError, OverflowError):
             self.partial = True
 
@@ -434,6 +446,14 @@ class LiveUsage:
                         self.hot.discard(key)
                     except OSError:
                         self.partial = True
+            for event in self.ag.poll(self.roots.get("Antigravity", []), self.started, first):
+                added = self._remember(event, None)
+                if added and (_seconds(event["ts"]) or 0) >= int(self.started):
+                    self._record(observation["usage"], "Antigravity", event["_path"], event, added)
+            self.partial |= self.ag.partial
+            if self.changed and self.on_usage:
+                self.on_usage(self.changed)
+            self.changed.clear()
             observation["partial"] |= self.partial
             for key in list(self.history):
                 if key <= second-60 or key > second:
@@ -445,8 +465,8 @@ class LiveUsage:
                 models.sort(key=lambda item: -item["tokens"])
                 points.append({"second": stamp, "tokens": sum(v["tokens"] for v in models),
                                "models": models, "partial": observation["partial"]})
-            return {"second": second, "started": int(self.started), "points": points, "sources": list(SOURCES),
-                    "watching": len(self.hot), "partial": self.partial}
+            return {"second": second, "started": int(self.started), "points": points, "sources": list(SOURCES if self.ag.watching else LOG_SOURCES),
+                    "watching": len(self.hot) + self.ag.watching, "partial": self.partial}
 
 
 class LiveMonitors:
@@ -455,7 +475,8 @@ class LiveMonitors:
     IDLE_TTL = 30
     STREAM_TIMEOUT = 10
 
-    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, directory, *, roots=None, clock=time.time, monotonic=time.monotonic, on_usage=None):
+        self.on_usage = on_usage
         self.directory = directory
         self.roots, self.clock, self.mono = roots, clock, monotonic
         self.condition = threading.Condition()
@@ -515,7 +536,7 @@ class LiveMonitors:
             if current is None:
                 if len(self.clients) >= self.MAX_CLIENTS:
                     raise ValueError("同时监控的窗口数已达上限")
-                monitor = LiveUsage(self.directory, roots=self.roots, clock=self.clock, monotonic=self.mono)
+                monitor = LiveUsage(self.directory, roots=self.roots, clock=self.clock, monotonic=self.mono, on_usage=self.on_usage)
             else:
                 monitor = current[1]
             self.clients[key] = (now, monitor)

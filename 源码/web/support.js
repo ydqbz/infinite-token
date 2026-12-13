@@ -111,6 +111,7 @@ function initSupport() {
   }
 
   function showUnreadChanges() {
+    if (state.view === "settings" || InfiniteBoost.active) return;
     if (preferencesLoaded && !document.hidden && prefs.seenChangeBatch !== changesDialog.dataset.batch) openChanges();
   }
 
@@ -178,7 +179,11 @@ function initSupport() {
     const headings = {idle: "软件更新", checking: "正在检查更新", current: "已是最新版本",
       available: "发现新版本", downloading: "正在下载更新", installing: "正在安装更新", error: "更新未完成"};
     const hasNew = latestVersion && latestVersion !== currentVersion;
-    if (currentVersion) $("running-version").textContent = "v" + currentVersion;
+    if (currentVersion) {
+      const version = $("running-version");
+      version.title = "v" + currentVersion;
+      version.textContent = version.title.replace(/-preview$/, "预览");
+    }
     $("update-heading").textContent = failure && phase === "current" && prefs.lastUpdateFailure !== resultKey
       ? "上次更新未完成" : headings[phase] || "软件更新";
     $("update-versions").textContent = currentVersion ? "当前 v" + currentVersion + (hasNew ? "　→　v" + latestVersion : "") : "";
@@ -220,7 +225,7 @@ function initSupport() {
     $("release-site").hidden = !available || canInstall;
     $("retry-update").hidden = phase !== "error" && phase !== "idle";
     $("done-update").hidden = available;
-    if (document.visibilityState !== "visible" || document.querySelector("dialog[open]")) return;
+    if (window.TokenStartup || document.visibilityState !== "visible" || document.querySelector("dialog[open]")) return;
     if (failure && preferencesLoaded && prefs.lastUpdateFailure !== resultKey && !displayed.has(resultKey)) {
       displayed.add(resultKey);
       openUpdate();
@@ -311,7 +316,7 @@ function initSupport() {
   document.addEventListener("visibilitychange", () => {if (!document.hidden) {showUnreadChanges(); poll();}});
   $("drawer").addEventListener("close", () => {draw(current); showUnreadChanges();});
   dialog.addEventListener("close", showUnreadChanges);
-  Promise.all([prefsReady, loadInstalledNotes().catch(() => {})]).then(() => {
+  Promise.all([prefsReady, loadInstalledNotes().catch(() => {}), window.TokenStartup?.done]).then(() => {
     preferencesLoaded = true;
     changesReady = true;
     draw(current);

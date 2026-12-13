@@ -15,6 +15,15 @@ const point = (second,...models) => ({second, models});
 const frame = (...points) => ({started:101, sources:["Codex","Claude Code"], points, second:points.at(-1).second});
 const pct = (pace, snapshot=row, now=200) => pace.percent(snapshot, now)?.value.toFixed(2);
 
+test("Antigravity App activity never decrements CLI account snapshots", () => {
+  const pace=meter(), provider="Antigravity";
+  const entry={...row,provider,origin:"agy",ratePerSecond:.04};
+  pace.observe({...frame(point(101,model(provider))),sources:[provider]});
+  assert.equal(pct(pace,entry),"63.00");
+  assert.equal(pace.estimate(entry,200).seconds,null);
+  assert.equal(pct(pace,entry,5000),undefined);
+});
+
 test("one estimate per active provider second, no movement on idle, replay, partial or disconnection", () => {
   const pace=meter();
   const first=point(101,model(),model());

@@ -150,7 +150,12 @@ def web_package(markup, version):
 class UpdateManager:
     def __init__(self, directory, current_version, on_ready=None):
         self.current = current_version.removeprefix("v")
-        self.current_key = version_key(self.current)
+        # A locally installed preview should still see its matching stable
+        # release. Remote tags and packages continue to require a stable x.y.z.
+        self.current_key = version_key(self.current.removesuffix("-preview"))
+        if self.current.endswith("-preview"):
+            major, minor, patch = self.current_key
+            self.current_key = major, minor, patch - 1
         self.directory = Path(directory)
         self.preference_file = self.directory / "update-reminders.json"
         self.on_ready = on_ready

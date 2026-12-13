@@ -1,0 +1,58 @@
+.assignment {
+  display:flex; flex-wrap:wrap; align-items:center; gap:0 10px;
+  margin:4px 0 0 14px; color:var(--muted); font-size:13px; line-height:1.45;
+}
+.assignment button, #assign-project button[data-undo] {
+  color:var(--ink); border:0; background:transparent; padding:4px 2px; min-height:30px;
+  font-weight:500; text-decoration:underline; text-decoration-color:var(--muted);
+  text-underline-offset:4px;
+}
+.assignment button:hover, #assign-project button[data-undo]:hover {
+  text-decoration-color:var(--red);
+}
+.assignment button:active, #assign-project button:active { opacity:.7 }
+.assignment-updated { margin:0 0 8px; color:var(--ink); font-size:13px; overflow-wrap:anywhere }
+#assign-project {
+  inset:0; margin:auto; width:min(416px,92vw); height:fit-content; max-height:90dvh;
+  border:1px solid var(--line); background:var(--panel); border-radius:18px;
+  padding:22px; box-shadow:0 12px 48px #0003; color:var(--ink);
+}
+#assign-project::backdrop {background:#0005}
+#assign-project h2 { margin:0; font-size:19px; line-height:1.35 }
+#assign-project p { margin:8px 0 0; color:var(--muted); font-size:13px; line-height:1.6; overflow-wrap:anywhere }
+#assign-project .assignment-title {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  overflow:hidden; margin-bottom:20px; font-size:14px;
+}
+#assign-project label { display:block; margin-bottom:6px; font-size:14px }
+#assign-project input {
+  width:100%; min-width:0; min-height:38px; padding:8px 10px; border-radius:8px;
+  background:var(--bg); border:1px solid var(--line); color:var(--ink); font-size:14px;
+}
+#assign-project input::placeholder { color:var(--muted) }
+#assign-project p[role="alert"] { color:var(--ink); font-weight:600 }
+.assignment-actions { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:9px; margin-top:20px }
+.assignment-actions button { padding:6px 14px; min-height:34px; font-size:14px; border-radius:8px }
+.assignment-actions button[data-undo] { margin-right:auto }
+#assign-project button[type="submit"] { background:var(--ink); color:var(--bg); border-color:transparent }
+.project-table { container-type:inline-size }
+.project-table button[data-project], #drawer-body>.subtext { overflow-wrap:anywhere }
+@container (max-width:640px) {
+  .project-table table,.project-table tbody { display:block }
+  .project-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  .project-table tbody tr {
+    display:grid; grid-template-columns:auto 1fr 1fr; gap:8px 14px;
+    padding:12px 0; border-bottom:1px solid var(--line);
+  }
+  .project-table tbody td {
+    padding:0; min-width:0; border:0; overflow-wrap:anywhere; white-space:normal;
+  }
+  .project-table td:first-child { grid-column:1 / -1 }
+  .project-table td:nth-child(2) { text-align:left }
+  .project-table .num::before {
+    display:block; color:var(--muted); font-size:12px; line-height:1.6;
+  }
+  .project-table td:nth-child(2)::before { content:"用量记录" }
+  .project-table td:nth-child(3)::before { content:"Token" }
+  .project-table td:nth-child(4)::before { content:"API折算费用" }
+}

@@ -87,15 +87,22 @@ function nav(){
 }
 function selectView(view){
   if(!Object.hasOwn(titles,view))return;
+  if(view==="models"&&state.view!==view&&!state.data?.status?.scanning&&
+      Date.now()-Date.parse(state.data?.status?.updated||"1970-01-01")>15000){
+    // Catch records written before opening the live subscription.
+    get("/api/scan",{method:"POST",headers:{"X-Infinite-Token":"1"}}).then(()=>load()).catch(()=>toast("暂时无法读取新用量，可点刷新重试"));
+  }
   state.view=view;
   if(location.hash.slice(1)!==view) location.hash=view;
   render();
 }
 let timer;
+let loading=false;
 let lastMarkup="";
 let opener="";
 async function load(){
   clearTimeout(timer);
+  loading=true;
   const version=++state.version;
   const args=new URLSearchParams({days:String(state.days)});
   if(!state.followToday){
@@ -111,6 +118,7 @@ async function load(){
     const d=await get(`/api/data?${args}`);
     if(version!==state.version)return;
     state.data=d;
+    window.InfiniteDesktop?.update();
     if(state.followToday)state.windowEnd=d.date;
     state.trend=list(d.trend);
     state.date=d.date;
@@ -125,8 +133,12 @@ async function load(){
     $("content").setAttribute("aria-busy","false");
     if(state.view!=="feedback"&&(!state.data || state.date!==state.data.date)){lastMarkup="";$("content").innerHTML=`<div class="panel empty">本地账本读取失败。${esc(error.message)} ${btn("重试",'data-action="retry"',"tiny")}</div>`;}
     timer=setTimeout(load,8000);
-  }
+  }finally{if(version===state.version)loading=false;}
 }
+window.addEventListener("usage-change",event=>{
+  // The live stream only sends a revision; all costs still come from a committed ledger.
+  if(!loading&&state.data&&event.detail!==state.data.status?.changeId)load();
+});
 function pickDate(value,reset){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(value))return;
   if(value>($("date").max||localDate())){toast("请选择今天或更早的日期");$("date").value=state.date;return;}
@@ -155,6 +167,36 @@ function modelTable(rows,empty){
 function options(values,current,allLabel){
   return `<option value="">${allLabel}</option>`+[...new Set(values)].sort().map(v=>`<option value="${esc(v)}" ${current===v?"selected":""}>${esc(v)}</option>`).join("");
 }
+function modelRefresh(d,rows){
+  const manual=manualPriceRefresh;
+  const status=manual.pending?manual.status:d.priceStatus||{};
+  const busy=manual.pending||status.refreshing;
+  const waiting=rows.filter(r=>r.tokens>r.pricedTokens);
+  const hints=(!state.source||state.source==="Antigravity")?list(d.unmeteredAntigravity)
+    .filter(name=>!state.model||state.model===name):[];
+  const messages=[];
+  if(manual.error)messages.push(manual.error);
+  else if(manual.pending&&status.scanning)messages.push("正在同步本机模型和用量…");
+  else if(busy)messages.push(status.totalSources?`正在核对费率 · ${status.completedSources||0}/${status.totalSources}个来源`:"正在读取本机记录并核对官方费率…");
+  else if(d.status?.scanning)messages.push(d.status.message);
+  else if(manual.models){
+    if(status.state==="failed")messages.push("联网核价失败，已保留本机价格");
+    else if(status.attempted){
+      const added=list(status.addedModels);
+      messages.push(`已核实${status.verifiedCount||0}个模型费率`+(added.length?`，新增${added.length}个`:""));
+      if(list(status.failedSources).length)messages.push("待重试 "+status.failedSources.join("、"));
+    }
+  }
+  if(!busy&&waiting.length){
+    const pending=new Set(list(d.prices).filter(p=>!p.applicable).map(p=>p.model));
+    const missing=state.period==="day"&&waiting.some(r=>pending.has(r.model));
+    messages.push(missing?"部分模型缺少当天费率，点击模型名查看依据":"部分用量暂未计价，点击模型名查看原因");
+  }
+  if(hints.length)messages.push("本机另有Antigravity记录缺少可核实的用量或时间，未计入合计（"+hints.slice(0,3).join("、")+"）");
+  return `<div class="model-sync" role="status"><span>${esc(messages.join(" · "))}</span>
+    ${btn(busy?"正在刷新…":"刷新模型与价格",`data-action="refresh-models" ${busy?"disabled":""}`,"tiny")}</div>`;
+}
+
 function models(d){
   const all=list(state.period==="all"?d.allModels:d.models);
   if(state.company&&!all.some(r=>r.company===state.company))state.company="";
@@ -168,29 +210,51 @@ function models(d){
   const range=`<div class="period-group" role="group" aria-label="模型统计范围">${[["day","所选日期"],["all","全部历史"]].map(([v,l])=>`<button data-period="${v}" aria-pressed="${state.period===v}">${l}</button>`).join("")}</div>`;
   const when=state.period==="all"?"全部已记录历史":esc(d.date);
   const page=listPage("models",JSON.stringify([state.period,d.date,state.company,state.source,state.model]),rows,"模型明细");
-  return `<section class="panel panel-inner models-panel">${header("模型与工具",range)}<div class="view-actions"><select id="company-filter" aria-label="筛选公司">${options(all.map(r=>r.company),state.company,"全部公司")}</select><select id="source-filter" aria-label="筛选使用工具">${options(byCompany.map(r=>r.source),state.source,"全部工具")}</select><select id="model-filter" aria-label="筛选模型">${options(matching.map(r=>r.model),state.model,"全部模型")}</select>${btn("查看费用收据 ↗",'data-action="filtered-receipt"')}</div><div class="filter-total"><span>统计范围<strong>${when}</strong></span><span>合计Token<strong>${fmt(total.tokens)}</strong></span><span>${partial(total)?"已计价小计":"API折算"}<strong>${esc(amount(total))}</strong></span>${coverage(total)?`<small>${esc(coverage(total))}</small>`:""}</div>${modelTable(page.rows,state.period==="all"?"该范围暂无已记录用量。":"该日期暂无记录。")}${page.footer}</section>`;
+  return `<section class="panel panel-inner models-panel">${header("模型与工具",range)}${modelRefresh(d,rows)}<div class="view-actions"><select id="company-filter" aria-label="筛选公司">${options(all.map(r=>r.company),state.company,"全部公司")}</select><select id="source-filter" aria-label="筛选使用工具">${options(byCompany.map(r=>r.source),state.source,"全部工具")}</select><select id="model-filter" aria-label="筛选模型">${options(matching.map(r=>r.model),state.model,"全部模型")}</select>${btn("查看费用收据 ↗",'data-action="filtered-receipt"')}</div><div class="filter-total"><span>统计范围<strong>${when}</strong></span><span>合计Token<strong>${fmt(total.tokens)}</strong></span><span>${partial(total)?"已计价小计":"API折算"}<strong>${esc(amount(total))}</strong></span>${coverage(total)?`<small>${esc(coverage(total))}</small>`:""}</div>${modelTable(page.rows,state.period==="all"?"该范围暂无已记录用量。":"该日期暂无记录。")}${page.footer}</section>`;
 }
 function projects(d){
   const page=listPage("projects",d.date,list(d.projects),"项目");
-  return `<section class="panel panel-inner">${header("当日项目用量")}${table([["项目"],["用量记录",1],["Token",1],["API折算费用",1]],page.rows.map(r=>[btn(r.project||"未归属项目",`data-project="${esc(r.project||"")}"`),fmt(r.events),fmt(r.tokens),expense(r)]))}${page.footer}</section>`;
+  return `<section class="panel panel-inner project-table">${header("当日项目用量")}${table([["项目"],["用量记录",1],["Token",1],["API折算费用",1]],page.rows.map(r=>[btn(r.project||"未归属项目",`data-project="${esc(r.project||"")}"`),fmt(r.events),fmt(r.tokens),expense(r)]))}${page.footer}</section>`;
+}
+// A session can switch models. Keep its lines for the disclosure, not pagination.
+function sessionGroups(sessions){
+  const groups=new Map();
+  for(const r of sessions){
+    const key=r.session && r.session!=="未知会话" ? JSON.stringify([r.source,r.session]) : Symbol();
+    let group=groups.get(key);
+    if(!group){
+      group={...r,tokens:0,pricedTokens:0,cost:0,events:0,lines:[]};
+      groups.set(key,group);
+    }
+    group.lines.push(r);
+    for(const field of ["tokens","pricedTokens","cost","events"])group[field]+=r[field]||0;
+  }
+  return [...groups.values()].sort((a,b)=>b.tokens-a.tokens||b.events-a.events);
 }
 function sessionTable(sessions, project){
   const inProject = project !== undefined;
   const page = listPage(inProject ? "project-sessions" : "daily-sessions",
-    JSON.stringify([state.date, project]),sessions,inProject ? "项目会话" : "当日会话");
+    JSON.stringify([state.date, project]),sessionGroups(sessions),inProject ? "项目会话" : "当日会话");
   const headers=[["会话摘要"],["模型"],["工具"],["Token",1],["API折算费用",1]];
   const rows=page.rows.map(r=>{
     const text=r.summary?.trim() || "暂无摘要";
     const parentTopic=r.summaryKind==="parent" && Boolean(r.summary?.trim());
     const origin=parentTopic ? "子会话缺少独立摘要，显示关联主会话的主题。" :
+      r.summaryKind==="fallback" ? "没有可读的摘要，按当天首次记录时间显示。" :
+      r.source==="Antigravity" && r.summaryKind==="summary" ? "来自Antigravity会话摘要" :
       r.summaryKind==="title" && r.summary?.trim() ? "来自会话标题" : "";
-    const key=esc(JSON.stringify([state.date,r.source,r.session,r.project,r.model]));
+    const key=esc(JSON.stringify([state.date,r.source,r.session,project,r.lines.length===1?r.model:null,r.project]));
+    const models=new Set(r.lines.map(line=>line.model));
+    const splitProject=new Set(r.lines.map(line=>line.project)).size>1;
+    const breakdown=r.lines.length>1 ? `<ul class="session-split">${r.lines.map(line=>
+      `<li><b>${esc(line.model)}</b>${splitProject?esc(line.project):""}<div>${fmt(line.tokens)}Token · ${expense(line)}</div></li>`
+    ).join("")}</ul>` : "";
     const disclosure=`<details class="session-topic">
       <summary data-session-key="${key}"><span>${parentTopic ? '<small class="parent-topic-label">主会话主题</small>' : ""}${esc(text)}</span></summary>
-      ${origin ? `<div class="session-origin">${origin}</div>` : ""}
-      <div class="session-id">会话编号 <code>${esc(r.session || "未记录")}</code></div>
-    </details>`;
-    const values=[esc(r.model),esc(r.source),fmt(r.tokens),expense(r)];
+      ${breakdown}${origin ? `<div class="session-origin">${origin}</div>` : ""}
+      ${r.source!=="Antigravity" ? `<div class="session-id">会话编号 <code>${esc(r.session || "未记录")}</code></div>` : ""}
+    </details>${typeof projectAssignment === "function" ? projectAssignment(r) : ""}`;
+    const values=[models.size>1?`${models.size}个模型`:esc(r.model),esc(r.source),fmt(r.tokens),expense(r)];
     return [disclosure,...values.map((value,i)=>
       `<span class="session-label" aria-hidden="true">${headers[i+1][0]}</span>${value}`)];
   });
@@ -356,9 +420,12 @@ document.addEventListener("click",e=>{
   if(k.period){state.period=k.period;render();return;}
   if("receiptModel" in k){receipt(k.receiptModel,k.source,k.company||"",k.receiptDate);return;}
   if("project" in k){
-    const project=k.project, sessions=list(state.data.sessions).filter(r=>(r.project||"")===project);
+    const project=k.project;
     listCursors.delete("project-sessions");
-    drawer("项目会话",()=>`<p class="subtext">${esc(state.date)} · ${esc(project||"未归属项目")}</p>${sessionTable(sessions,project)}`);return;
+    drawer("项目会话",()=>{
+      const sessions=list(state.data.sessions).filter(r=>(r.project||"")===project);
+      return `<p class="subtext">${esc(state.date)} · ${esc(project||"未归属项目")}</p>${sessionTable(sessions,project)}`;
+    });return;
   }
   if(k.action==="retry")load();
   if(k.action==="receipt")receipt();
@@ -366,6 +433,7 @@ document.addEventListener("click",e=>{
   if(k.action==="filtered-receipt")receipt(state.model,state.source,state.company);
   if(k.action==="scan")task("/api/scan",b);
   if(k.action==="refresh-prices")refreshPrices();
+  if(k.action==="refresh-models")refreshPrices(true);
 });
 document.addEventListener("change",e=>{
   const value=e.target.value;

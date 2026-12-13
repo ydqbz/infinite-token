@@ -4,8 +4,8 @@ import datetime as dt
 import json
 import mimetypes
 import os
+import re
 import secrets
-import subprocess
 import sys
 import threading
 import time
@@ -20,18 +20,27 @@ from insights import Insights
 from live_usage import LiveMonitors
 import migration
 import extra_sources
+import desktop_activity
+import antigravity_quota
 from flow import ProjectFlow
 from preferences import Preferences
 from updates import UpdateManager
 from install_update import cleanup_finished, start_install
+from desktop_host import DesktopHost
 
-VERSION = "1.4.3"
+VERSION = "1.5.0"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
 function ping() {fetch('/api/heartbeat',{method:'POST',headers:{'X-Infinite-Token':'1'},cache:'no-store'}).catch(()=>{});}
 ping();setInterval(ping,25000);document.addEventListener('visibilitychange',ping);
 })();"""
+
+
+def launch_background(preferences):
+    """Only a hex color may be embedded in the initial HTML and native command."""
+    color = preferences.get("themeBg")
+    return color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else "#111315"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,9 +89,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result(self.server.preferences.get())
             if path == "/api/live":
                 after = int(query["after"][0]) if "after" in query else None
-                return self.result(self.server.live.sample(query.get("monitor", [None])[0], after=after))
+                frame = self.server.live.sample(query.get("monitor", [None])[0], after=after)
+                return self.result(dict(frame, changeId=self.server.ledger.change_id))
             if path == "/api/quotas":
                 return self.result(self.server.insights.quotas(force=query.get("refresh") == ["1"]))
+            if path == "/api/desktop-activity":
+                return self.result(desktop_activity.activity(self.server.ledger, query.get("source",[""])[0]))
             if path == "/api/habits":
                 day = dt.date.fromisoformat(query.get("date", [dt.datetime.now(ZONE).date().isoformat()])[0])
                 return self.result(self.server.insights.habits(day.isoformat(), int(query.get("days", ["7"])[0]),
@@ -91,6 +103,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result(estimate(self.server.ledger, query))
             if path == "/api/source-roots":
                 return self.result({"roots":extra_sources.read_roots(self.server.ledger.directory)})
+            if path == "/api/projects":
+                return self.result({"projects":self.server.ledger.recent_projects()})
             if path in ("/api/data","/api/receipt","/api/flow"):
                 today = dt.datetime.now(ZONE).date().isoformat()
                 day = dt.date.fromisoformat(query.get("date",[today])[0]).isoformat()
@@ -111,6 +125,10 @@ class Handler(BaseHTTPRequestHandler):
             data = file.read_bytes()
             if file.name == "index.html":
                 self.server.last_visit = time.monotonic()
+                background = launch_background(self.server.preferences.get()).encode("ascii")
+                data = data.replace(b"<html ", b'<html style="--bg:' + background + b'" ', 1)
+                if self.server.tray_launch:
+                    data = data.replace(b'<script src="/startup.js"></script>', b'')
                 data = data.replace(b"</body>",b'<script src="/lifecycle.js"></script></body>')
             mime = {".js":"text/javascript",".css":"text/css",".html":"text/html",
                     ".svg":"image/svg+xml",".woff2":"font/woff2"}.get(file.suffix,mimetypes.guess_type(file.name)[0] or "application/octet-stream")
@@ -138,7 +156,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result(update_view(self.server))
             except (ValueError,RuntimeError,OSError) as exc:
                 return self.result({"error":str(exc)[:240]},409)
-        if path in ("/api/preferences","/api/source-roots","/api/quotas","/api/live/stop"):
+        if path in ("/api/preferences","/api/source-roots","/api/quotas","/api/live/stop","/api/projects/assign",
+                    "/api/quotas/image/preview","/api/quotas/image"):
             try:
                 size = int(self.headers.get("Content-Length","0"))
                 if not 0 < size <= 16384:
@@ -148,8 +167,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("无效的配置")
                 if path == "/api/preferences":
                     return self.result(self.server.preferences.save(data))
+                if path in ("/api/quotas/image/preview","/api/quotas/image"):
+                    text, stamp = data.get("text"), data.get("observedAt")
+                    if path.endswith("/preview"):
+                        now = time.time()
+                        rows = antigravity_quota.parse_panel(text, stamp, "ag-image")
+                        if not rows:
+                            raise ValueError("请截取包含Gemini模型、每周和5小时剩余百分比的完整用量面板。")
+                        if stamp > now or not antigravity_quota.active_panel(rows, now):
+                            raise ValueError("截图已过期或时间不正确，请重新截图。")
+                        return self.result({"rows":antigravity_quota.active_panel(rows, now)})
+                    return self.result(self.server.insights.save_antigravity_image(text,stamp))
                 if path == "/api/quotas":
                     return self.result(self.server.insights.save_quota(data))
+                if path == "/api/projects/assign":
+                    return self.result(self.server.ledger.assign_project(data["source"], data["session"], data["project"]))
                 if path == "/api/live/stop":
                     self.server.live.stop(data["monitor"])
                     return self.result({"ok":True})
@@ -159,13 +191,18 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,KeyError,TypeError,OSError) as exc:
                 return self.result({"error":str(exc)[:240]},400)
         if path == "/api/window" and self.headers.get("X-App-Instance")==self.server.instance:
-            open_window(self.server.url,self.server.ledger.directory)
+            self.server.desktop.show()
             return self.result({"ok":True})
         if path == "/api/heartbeat":
             self.server.last_visit = time.monotonic()
             return self.result({"ok":True})
         if path == "/api/scan":
             return self.result(self.server.ledger.request_scan(),202)
+        if path == "/api/models/refresh":
+            # Scan and fetch independently. The catalog swap and file imports
+            # serialize on the ledger's worker lock to preserve billing order.
+            self.server.ledger.request_scan(after_current=True)
+            return self.result(self.server.ledger.refresh_prices(), 202)
         if path == "/api/prices/refresh":
             return self.result(self.server.ledger.refresh_prices(),202)
         self.result({"error":"操作不存在"},404)
@@ -186,22 +223,6 @@ def estimate(ledger, query):
     return ledger.quote_event(event, day.isoformat())
 
 
-def open_window(url,directory):
-    host = Path(__file__).resolve().parent / "native-host" / "InfiniteToken.Window.exe"
-    if os.name == "nt" and host.is_file():
-        subprocess.Popen([str(host),url,str(Path(directory).resolve()/"窗口缓存"),str(os.getpid())],
-                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        return
-    for root in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
-        if os.environ.get(root):
-            edge = Path(os.environ[root]) / "Microsoft/Edge/Application/msedge.exe"
-            if edge.is_file():
-                subprocess.Popen([str(edge),"--app="+url,"--window-size=1400,900","--no-first-run"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return
-    webbrowser.open(url)
-
-
 def update_view(server):
     state = server.updates.status()
     try:
@@ -217,7 +238,7 @@ def install_release(server,archive,version,digest,restart_args):
     server.preparing_install.set()
     try:
         deadline = time.monotonic() + 150
-        while server.ledger.status()["scanning"] or server.ledger.price_busy:
+        while server.ledger.status()["scanning"] or server.ledger.live_busy or server.ledger.price_busy:
             if time.monotonic() >= deadline:
                 raise RuntimeError("账本仍在更新，请稍后重试安装")
             time.sleep(.25)
@@ -247,20 +268,25 @@ def needs_refresh(ledger):
 
 def maintain(server,standalone,auto_prices):
     last_scan = last_price = time.monotonic()
-    last_discovery = float("-inf")
-    while not server.stopping.wait(5):
+    last_discovery = last_live = float("-inf")
+    while not server.stopping.wait(1 if standalone else 5):
         moment = time.monotonic()
         if server.preparing_install.is_set():
             continue
-        if standalone and moment-server.last_visit > 180 and not server.ledger.status()["scanning"] and not server.ledger.price_busy:
-            if server.updates.status()["phase"] not in ("downloading","installing"):
-                server.shutdown()
-                return
+        if standalone and server.desktop.exit_requested(server.last_visit):
+            # Finish running jobs without scheduling new scans on the way out.
+            if (server.ledger.status()["scanning"] or server.ledger.live_busy or server.ledger.price_busy
+                    or server.updates.status()["phase"] in ("downloading","installing")):
+                continue
+            server.shutdown()
+            return
         if moment-last_scan >= server.preferences.scan_seconds():
             server.ledger.request_scan()
             last_scan = moment
+        if moment - last_live >= 3 and server.ledger.flush_live():
+            last_live = moment
         discover = (auto_prices and server.ledger.new_model_check.is_set()
-                    and not server.ledger.price_busy and moment-last_discovery >= 300)
+                    and not server.ledger.price_busy and moment-last_discovery >= 30)
         if auto_prices and (discover or moment-last_price >= 300):
             if discover or needs_refresh(server.ledger):
                 server.ledger.refresh_prices()
@@ -287,6 +313,7 @@ def main():
     parser = argparse.ArgumentParser(description="Infinite Token V"+VERSION)
     parser.add_argument("--data-dir",type=Path)
     parser.add_argument("--no-browser",action="store_true")
+    parser.add_argument("--tray",action="store_true",help="静默启动到Windows系统托盘")
     parser.add_argument("--no-price-refresh",action="store_true")
     parser.add_argument("--no-update-check",action="store_true",help="启动时跳过联网检查软件版本")
     parser.add_argument("--port",type=int,default=0)
@@ -312,7 +339,7 @@ def main():
             for _ in range(30):
                 existing = previous_instance(descriptor)
                 if existing:
-                    if not args.no_browser:
+                    if not args.no_browser and not args.tray:
                         try:
                             state = json.loads(descriptor.read_text(encoding="utf8"))
                             request = urllib.request.Request(existing+"/api/window",method="POST",data=b"",
@@ -340,8 +367,11 @@ def main():
         server.flow = ProjectFlow(server.ledger)
         server.preferences = Preferences(args.data_dir)
         server.insights = Insights(server.ledger, server.preferences)
-        server.live = LiveMonitors(server.ledger.directory)
+        server.live = LiveMonitors(server.ledger.directory, on_usage=server.ledger.live_usage)
         portable = getattr(sys,"frozen",False) and os.name == "nt"
+        server.tray_launch = args.tray
+        server.desktop = DesktopHost(server.url, args.data_dir, sys.executable if portable and use_default else "-",
+                                     launch_background(server.preferences.get()))
         if portable:
             cleanup_finished(BASE)
         restart_args = []
@@ -365,15 +395,17 @@ def main():
             server.updates.check()
         if not args.no_price_refresh and needs_refresh(server.ledger):
             server.ledger.refresh_prices()
-        threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()
-        if not args.no_browser:
-            open_window(server.url,args.data_dir)
         try:
+            if not args.no_browser:
+                server.desktop.show(tray=args.tray)
+                server.insights.start_antigravity(server.stopping)
+            threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()
             server.serve_forever(poll_interval=.3)
         except KeyboardInterrupt:
             pass
         finally:
             server.stopping.set()
+            server.desktop.close()
             server.live.shutdown()
             descriptor.unlink(missing_ok=True)
 
@@ -383,6 +415,8 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         if os.name == "nt" and getattr(sys,"frozen",False):
+            if "--tray" in sys.argv:
+                raise SystemExit(1) from None
             import ctypes
             ctypes.windll.user32.MessageBoxW(0,str(error),"Infinite Token启动失败",0x10)
         else:

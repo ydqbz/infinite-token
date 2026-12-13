@@ -9,7 +9,7 @@ import math
 import os
 import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import adapters
@@ -17,6 +17,7 @@ import extra_sources
 import pricing
 import migration
 import session_summaries
+import session_projects
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 SOURCE_NAMES = ("Codex", "Claude Code", "Antigravity")
@@ -70,6 +71,12 @@ class Ledger:
         self.price_busy = False
         self.new_model_check = threading.Event()
         self._noticed_models = set()
+        self._live_files = set()
+        # Owned by worker_lock. Eviction or restart simply replays the next
+        # changed file using the same idempotent full importer as a manual scan.
+        self._codex_cursors = collections.OrderedDict()
+        self.live_busy = False
+        self.change_id = 0
         self._price_status = pricing.status(self.directory)
         self.catalog = pricing.catalog(self.directory)
         self.rate_book = pricing.RateBook(self.directory,self.catalog)
@@ -84,6 +91,26 @@ class Ledger:
                     company TEXT, cost REAL, payload TEXT NOT NULL,
                     PRIMARY KEY(source,uid));
                 CREATE INDEX IF NOT EXISTS ix_events_day ON events(day);
+                -- A late import or project correction can affect any historical day.
+                CREATE TABLE IF NOT EXISTS flow_days(day TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID;
+                CREATE TRIGGER IF NOT EXISTS flow_insert AFTER INSERT ON events BEGIN
+                    INSERT INTO flow_days VALUES(NEW.day,1)
+                        ON CONFLICT(day) DO UPDATE SET revision=revision+1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS flow_delete AFTER DELETE ON events BEGIN
+                    INSERT INTO flow_days VALUES(OLD.day,1)
+                        ON CONFLICT(day) DO UPDATE SET revision=revision+1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS flow_update AFTER UPDATE ON events BEGIN
+                    INSERT INTO flow_days VALUES(NEW.day,1)
+                        ON CONFLICT(day) DO UPDATE SET revision=revision+1;
+                    INSERT INTO flow_days SELECT OLD.day,1 WHERE OLD.day<>NEW.day
+                        ON CONFLICT(day) DO UPDATE SET revision=revision+1;
+                END;
+                CREATE INDEX IF NOT EXISTS ix_event_session ON events(source,session,day);
+                CREATE TABLE IF NOT EXISTS session_projects(
+                    source TEXT,session TEXT,automatic TEXT NOT NULL,reason TEXT NOT NULL,manual TEXT,
+                    PRIMARY KEY(source,session)) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS ix_usage_rollup ON events(day,source,model,company,tokens,cost);
                 CREATE TABLE IF NOT EXISTS files(
                     source TEXT, path TEXT, size INTEGER, mtime TEXT, error TEXT,
@@ -91,12 +118,16 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS csv_versions(
                     source TEXT, uid TEXT, mtime_ns INTEGER NOT NULL, path TEXT NOT NULL,
                     PRIMARY KEY(source,uid)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS ag_hints(path TEXT, model TEXT, PRIMARY KEY(path,model));
                 CREATE TABLE IF NOT EXISTS notes(source TEXT PRIMARY KEY, nfiles INTEGER, note TEXT);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
                 CREATE TABLE IF NOT EXISTS legacy_codex(uid TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS codex_pairs(
                     summary_uid TEXT, session TEXT, native_uid TEXT NOT NULL,
                     PRIMARY KEY(summary_uid,session)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS codex_consumed(
+                    native_uid TEXT, session TEXT,
+                    PRIMARY KEY(native_uid,session)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS summary_files(
                     source TEXT, path TEXT, signature TEXT NOT NULL, PRIMARY KEY(source,path));
                 CREATE TABLE IF NOT EXISTS session_descriptions(
@@ -126,11 +157,34 @@ class Ledger:
                 if suspect:
                     db.execute("UPDATE files SET mtime='verify:' || substr(mtime,instr(mtime,':')+1) WHERE source='Codex'")
                 db.execute("INSERT INTO meta VALUES('codex_pair_check','1')")
+            if not db.execute("SELECT 1 FROM meta WHERE k='codex_pair_recheck_v2'").fetchone():
+                self._recheck_codex_pairs(db)
+                db.execute("INSERT INTO meta VALUES('codex_pair_recheck_v2','1')")
             stamp = db.execute("SELECT v FROM meta WHERE k='updated'").fetchone()
             if stamp:
                 self.state["updated"] = stamp[0]
             self._sync_rates(db)
+            missing = db.execute("SELECT DISTINCT model FROM events WHERE day=? AND cost IS NULL",
+                                 (dt.datetime.now(ZONE).date().isoformat(),))
+            self.notice_models({row[0] for row in missing})
         self.worker_lock = threading.Lock()
+
+    @staticmethod
+    def _recheck_codex_pairs(db):
+        # Earlier builds could let two summaries spend one native response.
+        # Limit rechecks to the session index and standard rollout filenames.
+        # Missing files and unproven relationships leave the ledger intact.
+        sessions = {r[0] for r in db.execute("SELECT DISTINCT session FROM codex_pairs")}
+        if not sessions:
+            return
+        paths = {r[0] for r in db.execute("""SELECT DISTINCT path FROM session_descriptions
+            WHERE source='Codex' AND session IN (SELECT session FROM codex_pairs)""")}
+        for path, in db.execute("SELECT path FROM files WHERE source='Codex'"):
+            name = Path(path).name.removesuffix(".zst").removesuffix(".jsonl")
+            if name in sessions or (name.startswith("rollout-") and name[-36:] in sessions):
+                paths.add(path)
+        db.executemany("""UPDATE files SET mtime='recheck:' || mtime
+                          WHERE source='Codex' AND path=?""", ((path,) for path in paths))
 
     @contextmanager
     def db(self):
@@ -144,11 +198,117 @@ class Ledger:
 
     def status(self):
         with self.lock:
-            return self.state.copy()
+            return dict(self.state, changeId=self.change_id, syncing=self.live_busy)
 
     def _update(self, **kwargs):
         with self.lock:
             self.state.update(kwargs)
+
+    @staticmethod
+    def _file_version(source, path, stat):
+        generation = "1.1.0" if extra_sources.handles(source) else "1.0.1"
+        if source == "Antigravity":
+            generation = "ag-steps-3"
+        if path.suffix.lower() == ".csv":
+            # Reprocess existing exports once to recover per-ID precedence.
+            generation = "csv-2"
+        version = generation + ":" + str(stat.st_mtime_ns)
+        related = getattr(adapters,"related_files",None)
+        if source == "Antigravity" and related:
+            for other in sorted(related(source,path)):
+                side = Path(other).stat()
+                version += f":{side.st_size}:{side.st_mtime_ns}"
+        if path.suffix.lower() in (".db",".vscdb",".sqlite",".sqlite3"):
+            wal = Path(str(path)+"-wal")
+            if wal.is_file():
+                version += ":" + str(wal.stat().st_mtime_ns)
+        return version
+
+    def assign_project(self, source, session, project):
+        with self.worker_lock, self.db() as db:
+            result = session_projects.assign(db, source, session, project)
+        with self.lock:
+            self.change_id += 1
+        return result
+
+    def recent_projects(self):
+        with self.db() as db:
+            return [row[0] for row in db.execute("""SELECT project FROM events
+                WHERE project NOT IN (?,?) GROUP BY project ORDER BY MAX(day) DESC,project LIMIT 200""",
+                (session_projects.UNKNOWN, session_projects.STANDALONE))]
+
+    def notice_models(self, models):
+        # Only a wake-up flag crosses into the fixed public catalog fetcher.
+        names = {pricing.canonical_model(name) for name in models if pricing.provider_for(name)}
+        with self.lock:
+            pending = names.difference(self.rate_book.latest, self._noticed_models)
+            if pending:
+                self._noticed_models.update(pending)
+                if not self.price_busy:
+                    self.new_model_check.set()
+
+    def live_usage(self, changes):
+        """Called by the sampler. Keep SQL, parsing and network I/O off its thread."""
+        self.notice_models({model for _, _, model in changes})
+        with self.lock:
+            self._live_files.update((source, path) for source, path, _ in changes)
+
+    def flush_live(self):
+        with self.lock:
+            if self.state["scanning"] or self.live_busy or not self._live_files:
+                return False
+            paths, self._live_files = self._live_files, set()
+            self.live_busy = True
+        threading.Thread(target=self._sync_live_files, args=(paths,), daemon=True, name="live-import").start()
+        return True
+
+    def _sync_live_files(self, paths):
+        # Only reread files with a measured change. Use the regular importer so a
+        # later full scan cannot bill the same generation a second time.
+        changed = False
+        try:
+            with self.worker_lock:
+                for source, path in paths:
+                    try:
+                        stat = path.stat()
+                        version = self._file_version(source, path, stat)
+                        with self.db() as db:
+                            prior = db.execute("SELECT size,mtime,error FROM files WHERE source=? AND path=?",
+                                               (source, str(path))).fetchone()
+                        if prior and tuple(prior) == (stat.st_size, version, ""):
+                            cursor = self._codex_cursors.get(path) if source == "Codex" else None
+                            if cursor is None or cursor.identity == cursor.identity_for(stat):
+                                continue
+                        try:
+                            self._import_file(source, path, stat, version, live=True)
+                        except adapters.ReplayCodex:
+                            # The tentative transaction was rolled back and its
+                            # cursor detached. Give direct evidence precedence.
+                            self._import_file(source, path, stat, version)
+                        changed = True
+                    except Exception:
+                        # A busy database or an incomplete append is retried by the
+                        # regular scanner, which also records per-source diagnostics.
+                        continue
+                if changed and any(s=="Antigravity" for s,_ in paths):
+                    with self.db() as db:
+                        session_projects.reconcile(db, [p for s,p in paths if s=="Antigravity"])
+        finally:
+            with self.lock:
+                if changed:
+                    self.change_id += 1
+                self.live_busy = False
+
+    @contextmanager
+    def priced_snapshot(self):
+        """Pin a WAL read view and the matching immutable price book together."""
+        with self.db() as db:
+            with self.price_lock:
+                db.execute("BEGIN")
+                # A deferred BEGIN alone does not establish a SQLite snapshot.
+                db.execute("SELECT v FROM meta WHERE k='revision'").fetchone()
+                book = self.rate_book
+            yield db, book
 
     def quote_event(self,event,day):
         return pricing.quote_row(event,self.rate_book.lookup(event.get("model"),day))
@@ -158,30 +318,52 @@ class Ledger:
         cost = quoted.get("cost")
         if cost is not None and (not math.isfinite(cost) or cost < 0):
             raise ValueError("费率计算结果无效")
-        return quoted.get("company") or "未知", cost
+        company = quoted.get("company")
+        if not company or company == "未知":
+            company = pricing.provider_for(event.get("model")) or "未知"
+        return company, cost
 
     def _sync_rates(self, db):
-        signature = "1.1.0-daily:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
+        signature = "1.5.0-daily-ag3:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
         prior = db.execute("SELECT v FROM meta WHERE k='price_signature'").fetchone()
         if prior and prior[0] == signature:
             return
-        for row in db.execute("SELECT rowid,day,payload FROM events"):
-            company,cost = self._price(json.loads(row["payload"]),row["day"])
-            db.execute("UPDATE events SET company=?,cost=? WHERE rowid=?", (company,cost,row["rowid"]))
+        for row in db.execute("SELECT rowid,day,payload,source FROM events"):
+            event = json.loads(row["payload"])
+            # Older transcripts may no longer exist. Requote the retained usage
+            # without modifying the original payload or counting a new request.
+            if row["source"] == "Antigravity":
+                event["model"] = adapters.antigravity_model_id(event.get("model"))
+            company,cost = self._price(event,row["day"])
+            model = pricing.canonical_model(event.get("model"))
+            db.execute("UPDATE events SET company=?,cost=?,model=COALESCE(?,model) WHERE rowid=?",
+                       (company,cost,model or None,row["rowid"]))
         db.execute("INSERT OR REPLACE INTO meta VALUES('price_signature',?)", (signature,))
         db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
 
-    def _import_file(self, source, path, stat, version):
+    def _import_file(self, source, path, stat, version, *, live=False):
         # The file marker commits together with its rows. An interrupted scan retries
         # the entire file, and identical IDs never create a second ledger entry.
         unknown = set()
-        with self.db() as db:
+        cursor = None
+        with self.db() as db, ExitStack() as readers:
             parse = extra_sources.parse_file if extra_sources.handles(source) else adapters.parse_file
             replaced_sessions = set()
+            assigned = {}
             legacy = source == "Codex" and db.execute("SELECT 1 FROM legacy_codex LIMIT 1").fetchone()
             changes_before = db.total_changes
-            paired = {}
-            events = parse(source, path, paired=paired) if source == "Codex" else parse(source, path)
+            paired = adapters.CodexPairs()
+            if source == "Codex" and path.suffix == ".jsonl":
+                # Detach before parsing. Failed reads, pricing or DB writes
+                # must never leave a cursor ahead of the committed ledger.
+                old = self._codex_cursors.pop(path, None)
+                # A regular scan remains authoritative. It may prime the most
+                # recently changed files, but never evict a hot live cursor.
+                if not legacy and (live or len(self._codex_cursors) < 12):
+                    cursor = old if live and old else adapters.CodexCursor()
+            events = parse(source, path, paired=paired, cursor=cursor) if source == "Codex" else parse(source, path)
+            if hasattr(events, "close"):
+                readers.callback(events.close)
             for event in events:
                 imported = path.suffix.lower() == ".csv" and bool(event.get("tool"))
                 event_source = "外部用量 · " + event["tool"] if imported else source
@@ -205,14 +387,28 @@ class Ledger:
                 if legacy:
                     db.execute("DELETE FROM legacy_codex WHERE uid=?", (str(key),))
                 day = usage_day(event["ts"])
-                model = event.get("model") or "未知模型"
+                model = pricing.canonical_model(event.get("model")) or "未知模型"
                 event["model"] = model
                 project = event.get("project") or "未归属项目"
                 session = event.get("session") or "未知会话"
-                if source == "Codex" and db.execute("""SELECT 1 FROM codex_pairs p
-                        JOIN events e ON e.source='Codex' AND e.uid=p.native_uid
-                        WHERE p.summary_uid=? AND p.session=?""", (key,session)).fetchone():
-                    continue  # An older copy must not resurrect a replaced summary.
+                if project == session_projects.UNKNOWN and session != "未知会话":
+                    identity = (event_source, session)
+                    if identity not in assigned:
+                        prior = db.execute("""SELECT COALESCE(manual,automatic) FROM session_projects
+                            WHERE source=? AND session=?""", identity).fetchone()
+                        assigned[identity] = prior[0] if prior else session_projects.UNKNOWN
+                    project = assigned[identity]
+                if source == "Codex":
+                    prior = db.execute("""SELECT p.native_uid FROM codex_pairs p
+                            JOIN events e ON e.source='Codex' AND e.uid=p.native_uid
+                            WHERE p.summary_uid=? AND p.session=?""", (key,session)).fetchone()
+                    if prior:
+                        native = (prior[0],session)
+                        if native not in paired.consumed and native not in paired.assigned:
+                            continue  # An older copy must not resurrect a replaced summary.
+                        # This same file proves the previous native match is
+                        # accounted for elsewhere. Restore the surviving row.
+                        db.execute("DELETE FROM codex_pairs WHERE summary_uid=? AND session=?", (key,session))
                 if source == "Antigravity" and session not in replaced_sessions:
                     # DB and transcript can describe the same generation with different IDs.
                     # The adapter chooses one full, measurable source per client/session.
@@ -220,7 +416,7 @@ class Ledger:
                                (source,session,event.get("detail")))
                     replaced_sessions.add(session)
                 company, cost = self._price(event,day)
-                if model not in self.rate_book.latest and pricing.OPENAI_MODEL.fullmatch(model):
+                if model not in self.rate_book.latest:
                     unknown.add(model)
                 db.execute("""INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(source,uid) DO UPDATE SET day=excluded.day,
@@ -238,8 +434,16 @@ class Ledger:
                      json.dumps(event,ensure_ascii=False,separators=(",",":"))))
             # The parser identified both representations in the same log.
             # Retire only the exact summary, atomically with the native insert.
+            if paired.consumed:
+                db.executemany("INSERT OR IGNORE INTO codex_consumed VALUES(?,?)", paired.consumed)
             for (summary_uid, owner), native_uid in paired.items():
-                db.execute("INSERT OR IGNORE INTO codex_pairs VALUES(?,?,?)",
+                if (native_uid,owner) not in paired.consumed and db.execute(
+                        "SELECT 1 FROM codex_consumed WHERE native_uid=? AND session=?",
+                        (native_uid,owner)).fetchone():
+                    continue  # A stale truncated copy has only a weaker reverse match.
+                db.execute("""INSERT INTO codex_pairs VALUES(?,?,?)
+                            ON CONFLICT(summary_uid,session) DO UPDATE SET native_uid=excluded.native_uid
+                            WHERE native_uid!=excluded.native_uid""",
                            (summary_uid, owner, native_uid))
                 db.execute("""DELETE FROM events WHERE source='Codex' AND uid=? AND session=?
                               AND EXISTS(SELECT 1 FROM events WHERE source='Codex' AND uid=? AND session=?)""",
@@ -257,15 +461,17 @@ class Ledger:
                     pass
             if db.total_changes != changes_before:
                 db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
+            if source == "Antigravity":
+                db.execute("DELETE FROM ag_hints WHERE path=?", (str(path),))
             db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                        (source,str(path),stat.st_size,version,""))
+        if cursor and cursor.context is not None:
+            self._codex_cursors[path] = cursor
+            if len(self._codex_cursors) > 12:
+                self._codex_cursors.popitem(last=False)
         # Signal only after the import commits. No log-derived IDs leave the machine.
-        if unknown - self._noticed_models:
-            with self.lock:
-                self._noticed_models.update(unknown)
-                # A concurrent refresh already scans all public model IDs.
-                if not self.price_busy:
-                    self.new_model_check.set()
+        if unknown:
+            self.notice_models(unknown)
 
     def request_scan(self, after_current=False):
         with self.lock:
@@ -415,20 +621,7 @@ class Ledger:
                             db.execute("UPDATE files SET present=1 WHERE source=? AND path=?", (source,str(path)))
                             try:
                                 stat = path.stat()
-                                generation = "1.1.0" if extra_sources.handles(source) else "1.0.1"
-                                if path.suffix.lower() == ".csv":
-                                    # Reprocess existing exports once to recover per-ID precedence.
-                                    generation = "csv-2"
-                                version = generation + ":" + str(stat.st_mtime_ns)
-                                related = getattr(adapters,"related_files",None)
-                                if source == "Antigravity" and related:
-                                    for other in sorted(related(source,path)):
-                                        side = Path(other).stat()
-                                        version += f":{side.st_size}:{side.st_mtime_ns}"
-                                if path.suffix.lower() in (".db",".vscdb",".sqlite",".sqlite3"):
-                                    wal = Path(str(path)+"-wal")
-                                    if wal.is_file():
-                                        version += ":" + str(wal.stat().st_mtime_ns)
+                                version = self._file_version(source, path, stat)
                                 marker = previous.get((source,str(path)))
                                 if not marker or marker[:2] != (stat.st_size,version) or marker[2] not in ("","NoMeasuredUsage","UnsupportedFormat"):
                                     tasks.append((source,path,stat,version))
@@ -442,11 +635,23 @@ class Ledger:
                     except Exception as exc:
                         if type(exc).__name__ not in ("NoMeasuredUsage","UnsupportedFormat"):
                             errors[source] += 1
+                        hints = set()
+                        if source == "Antigravity" and type(exc).__name__ in ("NoMeasuredUsage","UnsupportedFormat"):
+                            try:
+                                hints = {pricing.canonical_model(m) for m in adapters.antigravity_models(path)
+                                         if pricing.provider_for(m)}
+                                self.notice_models(hints)
+                            except (ValueError, OSError, sqlite3.Error, TypeError, OverflowError):
+                                pass
                         with self.db() as db:
+                            if source == "Antigravity":
+                                db.execute("DELETE FROM ag_hints WHERE path=?", (str(path),))
+                                db.executemany("INSERT INTO ag_hints VALUES(?,?)", [(str(path), m) for m in hints])
                             db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                                        (source,str(path),stat.st_size,version,type(exc).__name__))
                 stamp = now()
                 with self.db() as db:
+                    session_projects.reconcile(db, roots.get("Antigravity", []))
                     db.execute("INSERT OR REPLACE INTO meta VALUES('updated',?)",(stamp,))
                 message = f"已完成扫描，本次读取{len(tasks)}个文件"
                 if errors:
@@ -460,6 +665,7 @@ class Ledger:
         finally:
             with self.lock:
                 self.state["scanning"] = False
+                self.change_id += 1
                 again = self._rescan_requested
                 self._rescan_requested = False
             if again:
@@ -506,6 +712,7 @@ class Ledger:
         with self.lock:
             self._price_status.update(outcome)
             self.price_busy = False
+            self.change_id += 1
 
     def _historical(self, db):
         # All four reads share the caller's SQLite snapshot. Reuse it across
@@ -567,6 +774,7 @@ class Ledger:
                         inherited[key] = self._parent_topic(db,key[1],descriptions)
                     label = inherited[key]
                 group["summary"],group["summaryKind"] = label
+            session_projects.attach_labels(db, sessions.values(), day, ZONE)
             daily = {r["date"]:dict(r) for r in db.execute("""SELECT day AS date, SUM(tokens) AS tokens,
                 SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
                 COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
@@ -579,19 +787,23 @@ class Ledger:
                 label = (start+dt.timedelta(days=i)).isoformat()
                 trend.append(daily.get(label,empty_group(date=label)))
             history,all_models,counts = self._historical(db)
-            usage = collections.Counter()
+            usage, priced = collections.Counter(), collections.Counter()
             for group in models.values():
                 usage[group["model"]] += group["tokens"]
+                priced[group["model"]] += group["pricedTokens"]
             # Do not mutate the date lookup cache when annotating rows with usage.
-            catalog = [dict(self.rate_book.lookup(name, day), usedTokens=usage[name])
+            catalog = [dict(self.rate_book.lookup(name, day), usedTokens=usage[name], pricedTokens=priced[name])
                        for name in self.rate_book.latest]
-            for name in dict.fromkeys(m["model"] for m in all_models):
+            ag_hints = [row[0] for row in db.execute("""SELECT DISTINCT h.model FROM ag_hints h
+                JOIN files f ON f.source='Antigravity' AND f.path=h.path AND f.present=1 ORDER BY h.model""")]
+            for name in dict.fromkeys([m["model"] for m in all_models] + ag_hints):
                 if name in self.rate_book.latest or (name == "未知模型" and not usage[name]):
                     continue
-                url = pricing.URLS["OpenAI"] if pricing.OPENAI_MODEL.fullmatch(name) else ""
-                catalog.append(dict(model=name, title=name, company="未知", url=url, evidenceUrl=url,
+                provider = pricing.provider_for(name)
+                url = pricing.URLS.get(provider, "")
+                catalog.append(dict(model=name, title=name, company=provider or "未知", url=url, evidenceUrl=url,
                                     applicable=False, evidenceState="unpriced", priceSource="待核实官方价格",
-                                    usedTokens=usage[name]))
+                                    usedTokens=usage[name], pricedTokens=priced[name]))
             catalog.sort(key=lambda row: -row["usedTokens"])
             notes = {r["source"]:r for r in db.execute("SELECT * FROM notes")}
             failures = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error NOT IN ('','NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))
@@ -613,7 +825,7 @@ class Ledger:
                 sources.append(item)
         return dict(date=day,today=today,todayTotals=today_totals,days=days,
                     totals=totals,trend=trend,models=rank(models.values()),allModels=all_models,projects=rank(projects.values()),
-                    sources=sources,prices=catalog,sessions=rank(sessions.values()),history=history,
+                    unmeteredAntigravity=ag_hints,sources=sources,prices=catalog,sessions=rank(sessions.values()),history=history,
                     status=self.status(),priceStatus=self.price_status())
 
     def receipt(self,day,model=None,source=None,period="day",company=None):
@@ -627,10 +839,11 @@ class Ledger:
                 query += f" AND {field}=?"
                 args.append(value)
         rows = {}
-        with self.price_lock, self.db() as db:
+        with self.priced_snapshot() as (db, book):
             for rec in db.execute(query,args):
                 event = json.loads(rec["payload"])
-                quote = self.quote_event(event,rec["day"])
+                event["model"] = rec["model"]
+                quote = pricing.quote_row(event,book.lookup(rec["model"],rec["day"]))
                 key = (rec["model"],rec["source"])
                 row = rows.setdefault(key,empty_group(model=key[0],source=key[1],company=rec["company"],
                     url=quote.get("url") or "",notes=set(),pieces={},evidence={}))

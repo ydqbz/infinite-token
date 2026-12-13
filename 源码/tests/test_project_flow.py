@@ -22,7 +22,7 @@ class FlowAndSettingsTests(unittest.TestCase):
                 for uid,day,project,n,c in [('x','2026-12-01','一',30,None),('y','2026-12-02','二',60,0.25),('z','2026-12-03','三',70,1)]:
                     event=dict(total=n,output=n,complete=False)
                     db.execute('INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)',('tool',uid,day,'m',project,'s',n,'公司',c,json.dumps(event)))
-            with patch.object(l,'quote_event',create=True,return_value=dict(cost=.25,items=[dict(label='输出（含推理）',tokens=60,cost=.25)])):
+            with patch('pricing.quote_row',return_value=dict(cost=.25,items=[dict(label='输出（含推理）',tokens=60,cost=.25)])):
                 result=flow.read('2026-12-02',2)
             self.assertEqual(result['totals'],dict(tokens=90,pricedTokens=60,events=2,cost=.25))
             self.assertEqual(result['projects'][0]['project'],'二')

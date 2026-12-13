@@ -1,4 +1,4 @@
-"""Project and model drill-down using the same event prices as the ledger."""
+"""Two views of one ledger snapshot, grouped by model or by project."""
 import datetime as dt
 import json
 from collections import OrderedDict
@@ -36,43 +36,93 @@ class ProjectFlow:
         self.ledger = ledger
         self.cache = OrderedDict()
         self.lock = Lock()
+        self.daily = OrderedDict()
+
+    def _day(self, db, book, day, version):
+        key = (day, version)
+        with self.lock:
+            if key in self.daily:
+                self.daily.move_to_end(key)
+                return self.daily[key]
+        # Cache compact aggregates, never event payloads or conversation IDs.
+        buckets = {}
+        for row in db.execute("""SELECT project,model,company,source,tokens,cost,payload
+                                 FROM events WHERE day=?""", (day,)):
+            ident = (row["project"], row["model"], row["company"], row["source"])
+            if ident not in buckets:
+                buckets[ident] = empty_group(items={})
+            bucket = buckets[ident]
+            add(bucket, row)
+            event = json.loads(row["payload"])
+            event["model"] = row["model"]
+            quote = pricing.quote_row(event, book.lookup(row["model"], day)) if row["cost"] is not None else {}
+            for label, n, cost in breakdown(event, quote, row["tokens"]):
+                item = bucket["items"].setdefault(label, dict(label=label,tokens=0,pricedTokens=0,cost=0.0))
+                item["tokens"] += n
+                if cost is not None:
+                    item["pricedTokens"] += n
+                    item["cost"] += cost
+        with self.lock:
+            self.daily[key] = buckets
+            if len(self.daily) > 512:
+                self.daily.popitem(last=False)
+        return buckets
 
     def read(self, day, days):
-        start = (dt.date.fromisoformat(day) - dt.timedelta(days=days-1)).isoformat()
-        with self.ledger.price_lock, self.ledger.db() as db:
-            db.execute("BEGIN")
-            rev = db.execute("SELECT v FROM meta WHERE k='revision'").fetchone()[0]
-            key = (day, days, rev)
+        end = dt.date.fromisoformat(day)
+        dates = [(end - dt.timedelta(days=i)).isoformat() for i in reversed(range(days))]
+        start = dates[0]
+        with self.ledger.priced_snapshot() as (db, book):
+            revisions = dict(db.execute("SELECT day,revision FROM flow_days WHERE day BETWEEN ? AND ?", (start, day)))
+            cache_key = (day, days, tuple(revisions.get(d, 0) for d in dates))
             with self.lock:
-                if key in self.cache:
-                    self.cache.move_to_end(key)
-                    return self.cache[key]
-            totals = empty_group()
-            projects = {}
-            rows = db.execute("""SELECT day,project,model,company,tokens,cost,payload
-                FROM events WHERE day BETWEEN ? AND ?""", (start, day))
-            for row in rows:
-                project = projects.setdefault(row["project"], empty_group(project=row["project"], models={}))
-                model = project["models"].setdefault((row["model"],row["company"]),
-                    empty_group(model=row["model"], company=row["company"], items={}))
-                for group in (project, model, totals):
-                    add(group, row)
-                event = json.loads(row["payload"])
-                quote = self.ledger.quote_event(event, row["day"]) if row["cost"] is not None else {}
-                for label, n, cost in breakdown(event, quote, row["tokens"]):
-                    item = model["items"].setdefault(label, dict(label=label,tokens=0,pricedTokens=0,cost=0.0))
-                    item["tokens"] += n
-                    if cost is not None:
-                        item["pricedTokens"] += n
-                        item["cost"] += cost
+                if cache_key in self.cache:
+                    self.cache.move_to_end(cache_key)
+                    return self.cache[cache_key]
+            batches = [self._day(db, book, d, revisions.get(d, 0)) for d in dates]
+        totals = empty_group()
+        projects, models = {}, {}
+        for buckets in batches:
+            for (name, model_id, company, tool), bucket in buckets.items():
+                key = (model_id, company)
+                if name not in projects:
+                    projects[name] = empty_group(project=name, models={})
+                project = projects[name]
+                if key not in models:
+                    models[key] = empty_group(model=model_id, company=company, projects=[], sources={}, items={})
+                model = models[key]
+                if tool not in model["sources"]:
+                    model["sources"][tool] = empty_group(source=tool)
+                if key not in project["models"]:
+                    project["models"][key] = empty_group(model=model_id, company=company, items={})
+                pair = project["models"][key]
+                for group in (project, pair, model, model["sources"][tool], totals):
+                    for field in ("events", "tokens", "pricedTokens", "cost"):
+                        group[field] += bucket[field]
+                for label, part in bucket["items"].items():
+                    for items in (pair["items"], model["items"]):
+                        item = items.setdefault(label, dict(label=label,tokens=0,pricedTokens=0,cost=0.0))
+                        for field in ("tokens", "pricedTokens", "cost"):
+                            item[field] += part[field]
         order = {label: i for i,label in enumerate(("普通输入","缓存读取","缓存写入（5分钟）","缓存写入（1小时）","缓存写入（30分钟）","缓存写入（12小时）","输出（含推理）"))}
+        def sorted_items(group):
+            return sorted(group["items"].values(), key=lambda item: order.get(item["label"],99))
+
         for project in projects.values():
-            for model in project["models"].values():
-                model["items"] = sorted(model["items"].values(), key=lambda item: order.get(item["label"],99))
+            for key, pair in project["models"].items():
+                # Transpose existing project-model pairs without duplicating every line item.
+                models[key]["projects"].append(dict(project=project["project"],
+                    tokens=pair["tokens"], pricedTokens=pair["pricedTokens"], cost=pair["cost"], events=pair["events"]))
+                pair["items"] = sorted_items(pair)
             project["models"] = rank(project["models"].values())
-        result = dict(start=start, date=day, days=days, totals=totals, projects=rank(projects.values()))
+        for model in models.values():
+            model["projects"] = rank(model["projects"])
+            model["sources"] = rank(model["sources"].values())
+            model["items"] = sorted_items(model)
+        result = dict(start=start, date=day, days=days, totals=totals,
+                      projects=rank(projects.values()), models=rank(models.values()))
         with self.lock:
-            self.cache[key] = result
+            self.cache[cache_key] = result
             if len(self.cache)>8:
                 self.cache.popitem(last=False)
         return result

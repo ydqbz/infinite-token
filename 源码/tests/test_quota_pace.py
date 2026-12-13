@@ -41,6 +41,7 @@ class QuotaPaceTests(unittest.TestCase):
             def open_insights():
                 ins = Insights(ledger, None)
                 ins._paths = lambda: {}
+                ins._ag_summary = lambda: None
                 return ins
             record = dict(provider="示例",window="每周",unit="%",remaining=80)
             with patch("insights.time.time", return_value=1000):

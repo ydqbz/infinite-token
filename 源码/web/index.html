@@ -15,6 +15,10 @@
   <link rel="stylesheet" href="/panels.css">
   <link rel="stylesheet" href="/pagination.css">
   <link rel="stylesheet" href="/price-catalog.css">
+  <link rel="stylesheet" href="/flow.css">
+  <link rel="stylesheet" href="/desktop.css">
+  <link rel="stylesheet" href="/project-assign.css">
+  <script src="/startup.js"></script>
   <script src="/chart-path.js" defer></script>
   <script src="/price-catalog.js" defer></script>
   <script src="/pages.js" defer></script>
@@ -26,11 +30,23 @@
   <script src="/boost.js" defer></script>
   <script src="/workbench.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/desktop.js" defer></script>
+  <script src="/project-assign.js" defer></script>
 </head>
 <body>
-  <a class="skip" href="#main">跳到主要内容</a>
+  <a class="skip" href="#main" hidden>跳到主要内容</a>
   <aside class="sidebar" aria-label="侧边栏">
-    <div class="brand"><img src="/assets/brand.svg" alt=""><span>Infinite Token</span></div>
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 96 96" aria-hidden="true">
+        <g transform="rotate(-13 50 48)">
+          <path fill="none" stroke="currentColor" stroke-width="8" d="M29 51c6 9 11.3 13.3 17 11.8 8.1-2.1 11.3-19.9 21.1-29.3 6.4-6.1 13.4-5.4 17.7-.9 7 7.5 3.7 22-5.1 27.5-8 5-15.5.4-21.3-8L47.9 37.9c-4.1-5.1-9.1-6.8-14.4-4"/>
+          <rect x="6" y="47" width="4.5" height="4.5"/>
+          <rect x="14.2" y="42.2" width="6.6" height="6.6"/>
+          <rect x="24.4" y="35.5" width="9" height="8.9"/>
+        </g>
+      </svg>
+      <span>Infinite Token</span>
+    </div>
     <nav id="navigation" aria-label="主要导航"></nav>
     <div class="workspace" id="today-summary"></div>
     <button id="check-update" type="button" aria-haspopup="dialog" aria-label="检查软件更新">
@@ -50,6 +66,17 @@
   <dialog id="drawer" aria-labelledby="drawer-title">
     <div class="drawer-head"><h2 id="drawer-title"></h2><div class="drawer-controls"><button id="maximize-drawer" title="最大化详情" aria-label="最大化详情">⛶</button><button class="close" id="close-drawer" aria-label="关闭详情">×</button></div></div>
     <div id="drawer-body"></div><button id="resize-drawer" aria-label="调整窗口宽高，使用方向键微调" title="拖动调整宽高，方向键微调">◣</button>
+  </dialog>
+  <dialog id="si-ag-import" aria-labelledby="si-ag-title" aria-describedby="si-ag-note">
+    <header class="si-identity"><img src="/assets/antigravity.png" alt="" width="24" height="24"><b>Antigravity</b></header>
+    <h2 id="si-ag-title" tabindex="-1" autofocus>核对截图额度</h2>
+    <p id="si-ag-note">请核对截图时间和剩余百分比，确认后更新本机快照。</p>
+    <div id="si-ag-readings"></div>
+    <p id="si-ag-response" role="status"></p>
+    <footer>
+      <button type="button" id="si-ag-cancel">取消</button>
+      <button type="button" id="si-ag-save" class="si-primary" disabled>确认导入</button>
+    </footer>
   </dialog>
   <dialog id="update-window" aria-labelledby="update-heading">
     <div class="update-title">
@@ -88,16 +115,20 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.4.3">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.0">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>新模型自动收录</dt><dd>账本发现的新型号会出现在价格表里，gpt-6.3-astra已支持按使用日期计价。选择“当日待核实”可查看缺少适用费率的模型。</dd></div>
-      <div><dt>Boost每秒更新</dt><dd>近60秒曲线按日志上报间隔估算速率，短时采样不完整的部分用虚线标出。点选曲线可查看该秒实际入账量。</dd></div>
-      <div><dt>剩余额度更直观</dt><dd>开启Boost后，首页和订阅页显示两位小数的预估剩余百分比，数字平滑滚动。闲置时暂停估算，收到新余额后校准。原始快照可随时对照。</dd></div>
-      <div><dt>核对当日费用</dt><dd>点击总览中的待计价用量，按模型和工具查看哪些Token还没计价。后台刷新会保留选中的日期，并更新整个趋势区间。</dd></div>
-      <div><dt>修正重复入账</dt><dd>改进Codex用量去重。更正CSV时，保留工具名和ID即可用较新的记录覆盖旧值，填零可撤销。</dd></div>
-      <div><dt>窗口与更新说明</dt><dd>在支持的Windows系统上，标题栏随主题变色。展开更新详情后可单独滚动正文，操作按钮保持可见。</dd></div>
+      <div><dt>桌面额度条</dt><dd>点击图标选择工具，双击数字打开主窗口。双工具模式优先显示剩余比例最低的周期，悬停查看各自的额度详情。</dd></div>
+      <div><dt>锁定与解锁</dt><dd>点右端小锁后，鼠标可穿过长条操作下方应用。再点一次小锁即可解锁，也可从设置或托盘菜单解锁。</dd></div>
+      <div><dt>外观与停靠</dt><dd>在设置中选择显示内容、大小、不透明度和停靠位置。调整主题色时，悬浮窗同步预览。解锁后支持拖动吸附。</dd></div>
+      <div><dt>订阅额度</dt><dd>Codex可设为只看周额度。打开Antigravity的“查看用量”后，可同步可读的模型组额度，也可导入额度截图并核对。</dd></div>
+      <div><dt>用量与归属</dt><dd>用量流向支持按模型或项目查看。项目账本会单列项目外的独立会话，支持指定项目和撤销。Antigravity用量与订阅余额分开显示。</dd></div>
+      <div><dt>模型与计价</dt><dd>打开模型明细、Boost或悬浮窗可按秒检查新用量，支持读取Antigravity的本地计量。发现新型号会核对官方费率，也可以在模型明细中手动刷新。</dd></div>
+      <div><dt>实时与账本</dt><dd>Boost按工具分别估算速率，空闲时暂停扣减。多模型会话可展开核对，价格表可筛选部分计价的用量。长日志增量入账，历史流向按天缓存。</dd></div>
+      <div><dt>系统托盘</dt><dd>默认关闭主窗口会收起到托盘。单击托盘图标或再次启动可恢复原窗口，右键选择“退出 Infinite Token”可完全退出。</dd></div>
+      <div><dt>按需开启</dt><dd>在“设置”中可开启全局快捷键，使用Ctrl+Alt+I唤起主窗口，Ctrl+Alt+T切换悬浮窗，Ctrl+Alt+B切换Boost。使用默认账本时还可选择登录Windows后静默启动。</dd></div>
+      <div><dt>启动动画</dt><dd>打开应用时，三个像素点会用你的主题色画出∞标志。点一下或按Esc可跳过，开启“减少动态效果”后直接进入首页。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

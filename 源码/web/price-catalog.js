@@ -11,11 +11,28 @@ function modelFamily(p) {
  const name=p.model.toLowerCase();
  const gpt=name.match(/^gpt-(\d+o?)/);
  if(gpt)return "GPT-"+gpt[1];
- const claude=name.match(/^claude-(opus|sonnet|haiku|fable)/);
+ const claude=name.match(/^claude-([a-z]+)(?=-\d|$)/);
  if(claude)return "Claude "+claude[1][0].toUpperCase()+claude[1].slice(1);
  if(name.startsWith("gemini-"))return name.includes("flash")?"Gemini Flash":name.includes("pro")?"Gemini Pro":"Gemini";
  if(name.startsWith("deepseek-"))return "DeepSeek";
  return "其他系列";
+}
+
+function hasPriceGap(p){
+ return p.usedTokens>0 && (p.pricedTokens??(p.applicable?p.usedTokens:0))<p.usedTokens;
+}
+function dayPriceStatus(p){
+ if(hasPriceGap(p))return p.pricedTokens>0?"部分计价":"待计价";
+ return p.applicable?(p.usedTokens>0?"已计价":"可计价"):p.evidenceState==="prelaunch"?"尚未发布":"待核实";
+}
+function priceGap(p,day){
+ if(!hasPriceGap(p))return "";
+ const priced=p.pricedTokens||0;
+ const ratio=100*priced/p.usedTokens;
+ const percent=ratio>99.99?">99.99":ratio>0&&ratio<.01?"<0.01":String(+ratio.toFixed(2));
+ return `<div class="price-gap"><div><strong>${dayPriceStatus(p)} · 覆盖${esc(percent)}%</strong>
+   <div>共${fmt(p.usedTokens)}Token，${fmt(p.usedTokens-priced)}Token待计价</div></div>
+   ${btn("查看原因 ↗",`data-receipt-model="${esc(p.model)}" data-receipt-date="${esc(day)}" data-source=""`,"tiny")}</div>`;
 }
 
 function priceTiers(p) {
@@ -59,7 +76,7 @@ function priceDetail(p,day,added) {
  return `<article class="panel panel-inner price-detail">
   <div class="price-identity">${vendorLogo(p.company)}<div><p class="subtext">${esc(p.company)} · ${esc(modelFamily(p))}</p><h2>${esc(p.model)}</h2></div></div>
   <p class="price-day-state"><time>${esc(day)}</time><strong>${esc(stateLabel)}</strong>${added?'<span class="price-added">本次新增</span>':""}</p>
-  ${p.applicable?priceTiers(p):`<p class="price-unavailable">${esc(notes[p.evidenceState]||notes.unavailable)}</p>`}
+  ${priceGap(p,day)}${p.applicable?priceTiers(p):`<p class="price-unavailable">${esc(notes[p.evidenceState]||notes.unavailable)}</p>`}
   ${meta.length?`<dl>${meta.map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`:""}
   ${changeSummary(p.latestChange)}${proof||terms?`<p class="footnote">${proof} ${terms}</p>`:""}</article>`;
 }
@@ -83,7 +100,7 @@ function refreshNotice(status,pending=[],added=list(status.addedModels)) {
   const counts=status.totalModels?`官方目录已核实${status.verifiedCount||0}/${status.totalModels}个模型`:status.message;
   const changes=changed.length?"价格调整 "+names(changed):(!added.length&&!pending.length&&status.verifiedCount>0?"已核实模型未发现价格变化":"");
   if(pending.length){
-   const missing=`当日有${pending.length}个模型的费率待核实`;
+   const missing=`当日有${pending.length}个模型仍有用量未计价`;
    title=checked?title+"，"+missing:missing;
   }
   body=[status.attempted?"核查于"+status.attempted.slice(0,10):"",counts,added.length?"本次新增 "+names(added):"",changes,
@@ -93,25 +110,30 @@ function refreshNotice(status,pending=[],added=list(status.addedModels)) {
  return `<div class="price-notice" role="status" data-busy="${!!busy}"><span class="price-indicator" aria-hidden="true"></span><div><strong>${esc(title)}</strong><small>${esc(body)}</small></div></div>`;
 }
 
-async function refreshPrices() {
+async function refreshPrices(models=false) {
  const manual=manualPriceRefresh;
  if(manual.pending)return;
+ manual.models=models;
  manual.requested=true;manual.pending=true;manual.error="";manual.status={refreshing:true};
  render();
  try{
-  await get("/api/prices/refresh",{method:"POST",headers:{"X-Infinite-Token":"1","Content-Type":"application/json"},body:"{}"});
+  manual.status=await get(models?"/api/models/refresh":"/api/prices/refresh",{method:"POST",headers:{"X-Infinite-Token":"1","Content-Type":"application/json"},body:"{}"});
   do{
    await new Promise(resolve=>setTimeout(resolve,750));
    manual.status=await get("/api/prices/status");
-   if(manual.status.refreshing&&state.view==="prices")render();
+   if(models&&!manual.status.refreshing){
+    const scan=await get("/api/status");
+    if(scan.scanning)manual.status={...manual.status,refreshing:true,scanning:true};
+   }
+   if(manual.status.refreshing&&["prices","models"].includes(state.view))render();
   }while(manual.status.refreshing);
  }catch(error){
   manual.status={refreshing:false};
   manual.error=error.message+"。可重新刷新查看。";
  }finally{
   manual.pending=false;
-  if(state.view==="prices")render();
   await load();
+  if(["prices","models"].includes(state.view))render();
  }
 }
 
@@ -131,7 +153,7 @@ function prices(d) {
  const added=new Set(list(status.addedModels??d.priceStatus?.addedModels));
  // Retain the original catalog order within equal usage and discovery ranks.
  const rows=list(d.prices).slice().sort((a,b)=>(b.usedTokens||0)-(a.usedTokens||0)||added.has(b.model)-added.has(a.model));
- const used=rows.filter(p=>p.usedTokens>0), pending=used.filter(p=>!p.applicable);
+ const used=rows.filter(p=>p.usedTokens>0), pending=used.filter(hasPriceGap);
  const scopes=[["","全部模型",rows],["used","当日使用",used],["pending","当日待核实",pending],["added","本次新增",rows.filter(p=>added.has(p.model))]];
  const scope=scopes.find(([id,,items])=>id===panels.priceScope&&items.length)||scopes[0];
  panels.priceScope=scope[0];
@@ -153,7 +175,7 @@ function prices(d) {
   ${btn(busy?"正在核价…":retry?"重新刷新价格":"刷新官方价格",`data-action="refresh-prices" ${busy?"disabled":""}`,"tiny")}</div>`;
  const top=toolbar+refreshNotice(status,pending,[...added]);
  if(!active)return `<div class="stack pricing-page">${top}<div class="panel empty">没有匹配的模型。</div></div>`;
- const rowState=p=>p.applicable?"可计价":p.evidenceState==="prelaunch"?"尚未发布":"待核实";
+ const rowState=dayPriceStatus;
  const buttons=page.rows.map(p=>`<button type="button" data-price="${esc(p.model)}" class="price-row" aria-pressed="${p===active}">${vendorLogo(p.company)}
   <span class="price-row-name"><b>${esc(p.model)}</b><small>${esc(p.company)} · ${p.usedTokens>0?"当日"+shortValue(p.usedTokens)+"Token":esc(modelFamily(p))}</small></span>
   <span class="price-row-status">${added.has(p.model)?'<span class="price-added">新增</span>':""}${rowState(p)}</span></button>`).join("");

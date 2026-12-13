@@ -7,7 +7,7 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-internal sealed class LedgerWindow : Form
+internal sealed partial class LedgerWindow : Form
 {
     private readonly Uri endpoint;
     private readonly string profile;
@@ -52,19 +52,21 @@ internal sealed class LedgerWindow : Form
             source.GetLeftPart(UriPartial.Query) == endpoint.GetLeftPart(UriPartial.Query);
     }
 
-    private void ReceiveTheme(object sender, CoreWebView2WebMessageReceivedEventArgs args)
+    private void ReceiveMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         if (!IsAppPage(args.Source) || !IsAppPage(browser.CoreWebView2.Source)) return;
         string message;
         try { message = args.TryGetWebMessageAsString(); }
         catch (ArgumentException) { return; }
-        if (String.IsNullOrEmpty(message)) return;
+        if (String.IsNullOrEmpty(message) || message.Length > 4096) return;
+        if (message.StartsWith("desktop:", StringComparison.Ordinal)) { DesktopCommand(message.Substring(8)); return; }
+        if (message.StartsWith("reading:", StringComparison.Ordinal)) { ReceiveReading(message.Substring(8)); return; }
         Match theme = Regex.Match(message, @"\Acaption:(#[0-9a-fA-F]{6}):(#f5f3f0|#111214)\z");
         if (!theme.Success) return;
         ApplyTitleBar(ColorTranslator.FromHtml(theme.Groups[1].Value), ColorTranslator.FromHtml(theme.Groups[2].Value));
     }
 
-    private LedgerWindow(Uri endpoint, string profile, int parentPid)
+    private LedgerWindow(Uri endpoint, string profile, int parentPid, bool silent, string startupExe, Color background)
     {
         this.endpoint = endpoint;
         this.profile = profile;
@@ -75,18 +77,19 @@ internal sealed class LedgerWindow : Form
         Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
         Size = new Size(Math.Min(Width, work.Width), Math.Min(Height, work.Height));
         MinimumSize = new Size(600, 420);
-        BackColor = Color.FromArgb(16, 17, 19);
+        BackColor = background;
         browser.DefaultBackgroundColor = BackColor;
         browser.Dock = DockStyle.Fill;
         Controls.Add(browser);
-        Shown += Initialize;
+        SetupDesktop(parentPid, silent, startupExe);
+        ApplyTitleBar(BackColor, BackColor.GetBrightness() > .5f ? Color.Black : Color.White);
         if (parentPid > 0)
         {
             var timer = new Timer { Interval = 400 };
             Process parent;
             try { parent = Process.GetProcessById(parentPid); }
-            catch (ArgumentException) { Shown += (s, e) => Close(); return; }
-            timer.Tick += (s, e) => { if (parent.HasExited) Close(); };
+            catch (ArgumentException) { BeginInvoke(new Action(Quit)); return; }
+            timer.Tick += (s, e) => { if (parent.HasExited) Quit(); };
             FormClosed += (s, e) => { timer.Dispose(); parent.Dispose(); };
             timer.Start();
         }
@@ -99,14 +102,13 @@ internal sealed class LedgerWindow : Form
             Process.Start(new ProcessStartInfo(target.AbsoluteUri) { UseShellExecute = true });
     }
 
-    private async void Initialize(object sender, EventArgs args)
+    private async void Initialize()
     {
         try
         {
-            ApplyTitleBar(BackColor, Color.White);
             CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, profile);
             await browser.EnsureCoreWebView2Async(env);
-            browser.CoreWebView2.WebMessageReceived += ReceiveTheme;
+            browser.CoreWebView2.WebMessageReceived += ReceiveMessage;
             browser.CoreWebView2.NewWindowRequested += (s, e) => {
                 e.Handled = true;
                 if (e.IsUserInitiated) OpenOfficial(e.Uri);
@@ -120,28 +122,54 @@ internal sealed class LedgerWindow : Form
                     if (e.IsUserInitiated) OpenOfficial(e.Uri);
                 }
             };
+            browser.CoreWebView2.NavigationCompleted += (s, e) => {
+                if (!e.IsSuccess && !IsDisposed && !quitting) Fallback();
+            };
             browser.CoreWebView2.Navigate(endpoint.AbsoluteUri);
         }
-        catch (Exception)
+        catch (Exception) { if (!IsDisposed && !quitting) Fallback(); }
+    }
+
+    private void Fallback()
+    {
+        if (Visible)
         {
-            // The portable app still opens on Windows systems without a WebView2 runtime.
-            Process.Start(new ProcessStartInfo(endpoint.AbsoluteUri) { UseShellExecute = true });
-            Close();
+            try
+            {
+                Process.Start(new ProcessStartInfo(endpoint.AbsoluteUri) { UseShellExecute = true });
+                Environment.ExitCode = 2;
+            }
+            catch (System.ComponentModel.Win32Exception) { }
         }
+        Quit();
     }
 
     [STAThread]
     private static void Main(string[] args)
     {
         Uri uri;
-        if ((args.Length != 2 && args.Length != 3) || !Uri.TryCreate(args[0], UriKind.Absolute, out uri) ||
-            uri.Scheme != Uri.UriSchemeHttp || uri.Host != "127.0.0.1") return;
+        if ((args.Length != 2 && args.Length != 3 && args.Length != 5 && args.Length != 6) || !Uri.TryCreate(args[0], UriKind.Absolute, out uri) ||
+            uri.Scheme != Uri.UriSchemeHttp || uri.Host != "127.0.0.1" || uri.PathAndQuery != "/") return;
         SetCurrentProcessExplicitAppUserModelID("InfiniteToken.Ledger");
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         int parentPid = 0;
-        if (args.Length == 3 && !Int32.TryParse(args[2], out parentPid)) return;
-        Application.Run(new LedgerWindow(uri, args[1], parentPid));
+        if (args.Length >= 3 && !Int32.TryParse(args[2], out parentPid)) return;
+        bool silent = args.Length >= 5 && args[3] == "tray";
+        Color background = args.Length == 6 && Regex.IsMatch(args[5], @"\A#[0-9a-fA-F]{6}\z")
+            ? ColorTranslator.FromHtml(args[5]) : Color.FromArgb(17, 19, 21);
+        using (var window = new LedgerWindow(uri, args[1], parentPid, silent, args.Length >= 5 ? args[4] : "-", background))
+        {
+            // WinForms shows ApplicationContext.MainForm on startup. Leave it
+            // unset for a tray-only launch and explicitly end the message loop.
+            using (var context = new ApplicationContext())
+            {
+                window.FormClosed += (s,e) => context.ExitThread();
+                if (!silent) window.Show();
+                window.BeginInvoke(new Action(window.Initialize));
+                Application.Run(context);
+            }
+        }
     }
 }
 

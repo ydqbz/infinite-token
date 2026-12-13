@@ -11,7 +11,10 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from collections import OrderedDict, deque
 from pathlib import Path
+
+from source_paths import selected_files
 
 
 class NoMeasuredUsage(ValueError):
@@ -26,38 +29,30 @@ def _root(env, default):
     return Path(os.environ.get(env) or default).expanduser()
 
 
+def antigravity_roots():
+    home = _root("GEMINI_CLI_HOME", Path.home() / ".gemini")
+    return [home / "antigravity", home / "antigravity-cli"]
+
+
 def discover():
     home = Path.home()
     codex = _root("CODEX_HOME", home / ".codex")
     claude = _root("CLAUDE_CONFIG_DIR", home / ".claude")
-    gemini = _root("GEMINI_CLI_HOME", home / ".gemini")
     found = {"Codex": [], "Claude Code": [], "Antigravity": []}
     for folder in (codex / "sessions", codex / "archived_sessions"):
         for path in folder.rglob("*.jsonl*"):
             if path.name.endswith((".jsonl", ".jsonl.zst")):
                 found["Codex"].append(path)
     found["Claude Code"] = list((claude / "projects").rglob("*.jsonl"))
-    for folder in (gemini / "antigravity", gemini / "antigravity-cli"):
-        # Each database represents one conversation. The transcript and its shards
-        # may all repeat the same generation; use one source for each session.
-        databases = list((folder / "conversations").glob("*.db"))
-        ids = {p.stem for p in databases}
-        found["Antigravity"].extend(databases)
-        for folder_logs in (folder / "brain").glob("*/.system_generated/logs"):
-            if folder_logs.parents[1].name in ids:
-                continue
-            for name in ("transcript_full.jsonl", "transcript.jsonl"):
-                file = folder_logs / name
-                if file.is_file():
-                    found["Antigravity"].append(file)
-                    break
+    for folder in antigravity_roots():
+        found["Antigravity"].extend(selected_files("Antigravity", folder))
     return found
 
 
 _NOTES = {
     "Codex": "扫描本机活跃和归档会话，读取JSONL及Zstandard压缩记录。模型按使用事件和当时的会话上下文识别。",
     "Claude Code": "读取本机项目和子代理日志，以回复ID去重，区分普通输入、缓存读取、缓存写入及输出。",
-    "Antigravity": "读取App和CLI的本地会话数据库，并可回退到同会话的原生日志。只出现模型、用户输入或配额的记录没有可计量Token。",
+    "Antigravity": "读取App和CLI的本地计量记录，必要时核对同一响应的完成时间。仅有模型名或配额、缺少Token的请求不计费。",
 }
 
 
@@ -133,18 +128,21 @@ def _codex_ignored(prefix):
     return top[1] not in (b"session_meta", b"turn_context", b"token_usage_record")
 
 
-def _records(path, is_codex=False):
-    with _stream(path) as stream:
+def _records(path, is_codex=False, *, opened=None, cursor=None):
+    with (_stream(path) if opened is None else contextlib.nullcontext(opened)) as stream:
         while head := stream.readline(1024):
             if not head.strip():
                 continue
             ignore = is_codex and _codex_ignored(head)
             if ignore:
                 # A single screenshot or inline tool result can span many MiB.
+                start = stream.tell() - len(head) if cursor and not head.endswith(b"\n") else None
                 while not head.endswith(b"\n"):
                     head = stream.readline(256 * 1024)
                     if not head:
-                        break
+                        if cursor:
+                            cursor.partial = start
+                        return
                 continue
             if not head.endswith(b"\n") and len(head) == 1024:
                 head += stream.readline()
@@ -152,6 +150,8 @@ def _records(path, is_codex=False):
                 record = json.loads(head)
             except (ValueError, UnicodeDecodeError) as exc:
                 if not head.endswith(b"\n") and path.suffix == ".jsonl":
+                    if cursor:
+                        cursor.partial = stream.tell() - len(head)
                     return  # an active append may end halfway through the final line
                 raise UnsupportedFormat("用量日志包含无效JSON行") from exc
             if isinstance(record, dict):
@@ -238,7 +238,83 @@ def _subtract_native(delta, native):
     return result
 
 
-def _codex(path, paired=None):
+class CodexPairs(dict):
+    def __init__(self):
+        super().__init__()
+        # Native responses already accounted for by a following report or
+        # cumulative interval cannot also replace an earlier summary.
+        self.consumed = set()
+        self.assigned = set()
+
+    def __setitem__(self, summary, native):
+        self.assigned.add((native, summary[1]))
+        super().__setitem__(summary, native)
+
+
+class ReplayCodex(Exception):
+    """A following report changed a tentative reverse-order assignment."""
+
+
+class CodexCursor:
+    """In-process checkpoint for an append-only JSONL. Never store log text."""
+    def __init__(self):
+        self.identity = None
+        self.size = self.offset = 0
+        self.partial = None
+        self.context = None
+        self.emitted = set()
+        self.pending = []
+        self.signatures = {}
+        self.unpaired = {}
+        self.tentative = set()
+
+    @staticmethod
+    def identity_for(stat):
+        return stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", None)
+
+    @staticmethod
+    def _fingerprint(stream, size):
+        # Detect rewrites even when a producer truncates and regrows the file
+        # between samples. Keep hashes, not the actual bytes of a conversation.
+        h = hashlib.sha256()
+        for start in sorted({0, max(size // 2 - 2048, 0), max(size - 4096, 0)}):
+            stream.seek(start)
+            h.update(stream.read(min(size - start, 4096)))
+        return h.digest()
+
+    def begin(self, stream):
+        stat = os.fstat(stream.fileno())
+        identity = self.identity_for(stat)
+        if not (self.identity == identity and stat.st_ino and stat.st_size > self.size
+                and stat.st_mtime_ns >= self.mtime
+                and self.fingerprint == self._fingerprint(stream, self.size)):
+            self.__init__()
+        self.identity = identity
+        self.partial = None
+        stream.seek(self.offset)
+
+    def finish(self, stream, path):
+        size = stream.tell()
+        stat = path.stat()
+        if self.identity != self.identity_for(stat) or stat.st_size < size:
+            raise OSError("用量文件已替换或截断，等待重新读取")
+        self.size = size
+        self.mtime = stat.st_mtime_ns
+        self.offset = size if self.partial is None else self.partial
+        self.fingerprint = self._fingerprint(stream, size)
+
+
+def _codex(path, paired=None, cursor=None):
+    with _stream(path) as stream:
+        if cursor:
+            cursor.begin(stream)
+        records = _records(path, is_codex=True, opened=stream, cursor=cursor)
+        yield from _codex_rows(path, records, paired, cursor)
+        if cursor:
+            cursor.finish(stream, path)
+
+
+def _codex_rows(path, records, paired, cursor):
     previous = {}
     session = path.name.split(".jsonl")[0]
     model = project = turn = ""
@@ -247,13 +323,28 @@ def _codex(path, paired=None):
     initialized = False
     replay_end = 0
     in_parent_replay = False
-    emitted_native = set()
-    pending = []
+    if cursor and cursor.context:
+        (previous, session, model, project, turn, fork_parent, fork_time,
+         detail, initialized, replay_end, in_parent_replay) = cursor.context
+    emitted_native = cursor.emitted if cursor else set()
+    pending = cursor.pending if cursor else []
     # A report can precede the matching provider record. Retain only counts
     # and attribution fields, never response content, for that reverse order.
     legacy = []
-    native_signatures = {}
-    for record in _records(path, is_codex=True):
+    native_signatures = cursor.signatures if cursor else {}
+    new_signatures = set()
+
+    def consume(key, scope, used):
+        if cursor and key in cursor.tentative:
+            # At the last EOF this native response looked like the matching
+            # half of an earlier summary. Re-evaluate the whole file once,
+            # with the new evidence, before committing either representation.
+            raise ReplayCodex()
+        native_signatures[(scope,_usage_signature(used))].pop(key,None)
+        if isinstance(paired, CodexPairs):
+            paired.consumed.add((key, scope[0]))
+
+    for record in records:
         p = record.get("payload")
         if not isinstance(p, dict):
             continue
@@ -309,7 +400,11 @@ def _codex(path, paired=None):
                 emitted_native.add(key)
                 scope = (owner, measured_turn)
                 signature = (scope,_usage_signature(usage))
-                native_signatures.setdefault(signature,set()).add(key)
+                # Equal counts can occur several times in a turn. Always
+                # assign responses in file order, independent of chunking.
+                native_signatures.setdefault(signature,OrderedDict())[key] = None
+                if cursor and signature in cursor.unpaired:
+                    new_signatures.add(signature)
                 pending.append((key,scope,usage,p.get("thread_token_usage")))
                 yield row
             continue
@@ -362,7 +457,7 @@ def _codex(path, paired=None):
                        (cumulative and item[3] == cumulative)]
             if matches:
                 key, used_scope, used, _ = matches[-1]
-                native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                consume(key, used_scope, used)
                 if paired is not None and used_scope == scope and _usage_signature(used) == _usage_signature(raw):
                     paired[summary_key, owner] = key
                 continue
@@ -372,7 +467,7 @@ def _codex(path, paired=None):
                     # The total interval is fully explained by the native calls.
                     # A disagreeing last-call summary cannot be an additional charge.
                     for key, used_scope, used, _ in recent:
-                        native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                        consume(key, used_scope, used)
                     continue
             # In mixed-format files some calls only have a legacy record. A
             # cumulative interval proves the residual even when native and
@@ -387,20 +482,44 @@ def _codex(path, paired=None):
                     continue
                 raw = residual
                 for key, used_scope, used, _ in recent:
-                    native_signatures[(used_scope,_usage_signature(used))].discard(key)
+                    consume(key, used_scope, used)
         row = _codex_event(raw,ts,info.get("model") or p.get("model") or model,project,owner,
                            summary_key,single,detail)
         if row is not None:
             if not single and inconsistent:
                 row["complete"] = False
             legacy.append((row,(scope,_usage_signature(raw))))
+    if cursor:
+        cursor.context = (previous, session, model, project, turn, fork_parent, fork_time,
+                          detail, initialized, replay_end, in_parent_replay)
+        cursor.pending = pending
+        pending_keys = {item[0] for item in pending}
+        cursor.tentative.intersection_update(pending_keys)
+        # Direct matches in the new batch take precedence. Give any remaining
+        # native responses to older unpaired summaries before newer ones.
+        for signature in new_signatures:
+            available = native_signatures[signature]
+            earlier = cursor.unpaired[signature]
+            while available and earlier:
+                summary = earlier.popleft()
+                native, _ = available.popitem(last=False)
+                if native in pending_keys:
+                    cursor.tentative.add(native)
+                if paired is not None:
+                    paired[summary] = native
+            if not earlier:
+                del cursor.unpaired[signature]
     for row, signature in legacy:
         matching = native_signatures.get(signature)
         if matching:
-            native_key = matching.pop()
+            native_key, _ = matching.popitem(last=False)
+            if cursor and native_key in pending_keys:
+                cursor.tentative.add(native_key)
             if paired is not None:
                 paired[row["key"], row["session"]] = native_key
         else:
+            if cursor:
+                cursor.unpaired.setdefault(signature, deque()).append((row["key"], row["session"]))
             yield row
 
 
@@ -515,16 +634,114 @@ def _text(value):
         return ""
 
 
-def _antigravity_db(path):
+def _ag_time(stamp):
+    seconds, nanos = stamp.get(1), stamp.get(2, 0)
+    if (_integer(seconds) and 946684800 <= seconds < 7258118400
+            and _integer(nanos) and nanos < 1_000_000_000):
+        return seconds, nanos
+    return None
+
+
+def _ag_step_times(conn, *, recent=False):
+    """Match a *completed* step to a generation by its entire usage submessage.
+
+    Some App builds omit the original chat.9.4 timestamp. In those sessions
+    steps.metadata.9 repeats chat.4 byte for byte, .35 repeats the response ID,
+    and .7/.8/.32 contain the completion timestamp. Never join by row number,
+    model enum or file mtime. Do not query the step payload.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(steps)")}
+    if "metadata" not in columns:
+        return {}
+    query = "SELECT metadata FROM steps"
+    if recent and "idx" in columns:
+        query += " ORDER BY idx DESC LIMIT 512"
+    times = {}
+    for (metadata,) in conn.execute(query):
+        try:
+            step = _wire(metadata)
+            raw = step.get(9)
+            if not isinstance(raw, memoryview) or not raw:
+                continue
+            response = _wire(raw).get(11)
+            if not _text(response) or step.get(35) != response:
+                continue
+            stamp = _ag_time(_wire(step.get(7)))
+            if not stamp or stamp not in (_ag_time(_wire(step.get(8))), _ag_time(_wire(step.get(32)))):
+                continue
+            start = _ag_time(_wire(step.get(1)))
+            if start and start > stamp:
+                continue
+            digest = hashlib.sha256(raw).digest()
+            if times.setdefault(digest, stamp) != stamp:
+                times[digest] = None  # Ambiguous, even if a third step matches.
+        except UnsupportedFormat:
+            continue  # Non-generation steps can use unrelated metadata layouts.
+    return times
+
+
+def _ag_open(path):
+    return sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.15)
+
+
+def antigravity_model_id(model):
+    # The App sometimes appends the thinking level to the transcript ID.
+    # https://antigravity.google/docs/models/ and https://aistudio.google.com/models/hydrogen
+    # Keep this local to Antigravity. Never strip an arbitrary model/version suffix.
+    if isinstance(model, str) and re.fullmatch(
+        r"(?:models/)?gemini-4-hydrogen-(?:low|medium|high|xhigh|extra)", model
+    ):
+        return "gemini-4-hydrogen"
+    return model
+
+
+def _ag_model(chat):
+    return antigravity_model_id(_text(chat.get(19)) or _text(chat.get(21)))
+
+
+def antigravity_models(path):
+    """Model hints for unmetered sessions. A hint is never a billable event."""
+    path = Path(path)
+    if path.suffix == ".db":
+        with contextlib.closing(_ag_open(path)) as conn:
+            return {name for (blob,) in conn.execute("SELECT data FROM gen_metadata")
+                    if (name := _ag_model(_wire(_wire(blob).get(1))))}
+    return {antigravity_model_id(name) for row in _records(path) if row.get("type") == "PLANNER_RESPONSE"
+            and isinstance(name := row.get("model_id") or row.get("model"), str) and name}
+
+
+def _antigravity_db(path, *, cursor=None):
     # Wire format reference: junhoyeo/tokscale, antigravity_cli.rs, revision
     # 292f84c4881560a3a77c492b2409b45fa56ac4a1. Field 1 is a model enum.
     detail = "Antigravity CLI" if "antigravity-cli" in path.parts else "Antigravity App"
     emitted = False
-    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as conn:
-        for idx, blob in conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx"):
+    with contextlib.closing(_ag_open(path)) as conn:
+        step_times = None
+        if cursor is None:
+            records = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx")
+        elif cursor.index is None:
+            # A cold database that resumed during Boost: read only its tail.
+            records = conn.execute("""SELECT idx, data FROM gen_metadata WHERE idx >=
+                                    (SELECT MIN(idx) FROM (SELECT idx FROM gen_metadata ORDER BY idx DESC LIMIT 64))
+                                    ORDER BY idx""")
+        elif cursor.waiting:
+            args = [cursor.index, *cursor.waiting]
+            markers = ",".join("?" for _ in cursor.waiting)
+            records = conn.execute("SELECT idx, data FROM gen_metadata WHERE idx > ? OR idx IN (" +
+                                   markers + ") ORDER BY idx LIMIT 64", args)
+            cursor.waiting.clear()
+        else:
+            records = conn.execute("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT 64", (cursor.index,))
+        for idx, blob in records:
+            if cursor is not None:
+                cursor.read += 1
+                if cursor.index is None or idx > cursor.index:
+                    cursor.index = idx
             chat = _wire(_wire(blob).get(1))
             usage = _wire(chat.get(4))
             if not any(_integer(usage.get(k)) for k in (2,3,4,5,9,10)):
+                if cursor is not None:
+                    cursor.retry(idx)
                 continue
             inputs, cached, written = (usage.get(k,0) for k in (2,5,4))
             if 3 not in usage and (9 in usage or 10 in usage):
@@ -534,17 +751,28 @@ def _antigravity_db(path):
                 raise UnsupportedFormat("Antigravity用量结构与已知版本不同")
             total = inputs + cached + written + output
             if not total:
+                if cursor is not None:
+                    cursor.retry(idx)
                 continue
             if 9 in usage and 10 in usage and (
                 not (_integer(usage[9]) and _integer(usage[10])) or usage[9] + usage[10] != output
             ):
                 raise UnsupportedFormat("Antigravity输出用量分项不一致")
-            stamp = _wire(_wire(chat.get(9)).get(4))
-            seconds = stamp.get(1)
-            if not _integer(seconds) or not (946684800 <= seconds < 7258118400):
+            stamp = _ag_time(_wire(_wire(chat.get(9)).get(4)))
+            if not stamp:
+                if step_times is None:
+                    step_times = _ag_step_times(conn, recent=cursor is not None)
+                stamp = step_times.get(hashlib.sha256(chat[4]).digest())
+            if not stamp and cursor is not None:
+                # The matching step may commit one transaction after generation.
+                cursor.retry(idx)
+                cursor.missing_stamp = True
+                continue
+            if not stamp:
                 raise UnsupportedFormat("有Antigravity用量但缺少可信的逐次生成时间")
-            ts = dt.datetime.fromtimestamp(seconds,dt.timezone.utc).isoformat()
-            model = _text(chat.get(19)) or _text(chat.get(21))
+            seconds, nanos = stamp
+            ts = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).replace(microsecond=nanos // 1000).isoformat()
+            model = _ag_model(chat)
             rid = _text(usage.get(11))
             key = _key("ag-response",rid) if rid else _key("ag-generation",path.stem,idx)
             emitted = True
@@ -555,11 +783,11 @@ def _antigravity_db(path):
         raise NoMeasuredUsage("会话数据库没有带用量的模型生成记录")
 
 
-def _antigravity_transcript(path):
-    session = path.parents[2].name
+def _antigravity_transcript(path, *, records=None):
+    session = path.parents[2].name if path.parent.name == "logs" and len(path.parents) >= 3 else path.parent.name
     detail = "Antigravity CLI" if "antigravity-cli" in path.parts else "Antigravity App"
     emitted = False
-    for line, r in enumerate(_records(path)):
+    for line, r in enumerate(_records(path) if records is None else records):
         if r.get("type") != "PLANNER_RESPONSE" or not any(
             k in r for k in ("input_tokens","output_tokens","cache_read_tokens","cache_write_tokens")
         ):
@@ -577,7 +805,8 @@ def _antigravity_transcript(path):
         if r.get("response_id"):
             key = _key("ag-response",r["response_id"])
         emitted = True
-        yield _row(stamp,r.get("model_id") or r.get("model"),"",session,key,input=counts[0],cached=counts[1],
+        model = antigravity_model_id(r.get("model_id") or r.get("model"))
+        yield _row(stamp,model if isinstance(model, str) else "","",session,key,input=counts[0],cached=counts[1],
                    output=counts[2],unknown_write=counts[3],write5=0,write1h=0,total=total,
                    complete="input_tokens" in r and "output_tokens" in r,
                    single_request=True,detail=detail,has_response_id=bool(r.get("response_id")))
@@ -618,10 +847,111 @@ def _antigravity(path):
     yield from rows.values()
 
 
-def parse_file(source, path, *, paired=None):
+class _AgCursor:
+    def __init__(self, stat):
+        self.identity = stat.st_dev, stat.st_ino
+        self.signature = None
+        self.index = -1
+        self.offset = 0
+        self.pending = False
+        self.missing_stamp = False
+        self.waiting = set()
+
+    def retry(self, idx):
+        # The app may UPDATE a placeholder instead of appending a generation.
+        # Retry only when this database/WAL changes, with bounded state.
+        self.waiting.add(idx)
+        if len(self.waiting) > 16:
+            self.waiting.remove(min(self.waiting))
+
+    def records(self, path):
+        # Only for standalone JSONL exports; never combine a conversation's
+        # live DB and transcript, which can describe the same request.
+        with path.open("rb") as stream:
+            stream.seek(self.offset)
+            end = self.offset + 2*1024*1024
+            while self.offset < end:
+                line = stream.readline(2*1024*1024)
+                if not line:
+                    return
+                if not line.endswith(b"\n"):
+                    if len(line) == 2*1024*1024:
+                        self.offset = stream.tell()
+                        self.pending = True
+                    return
+                self.offset = stream.tell()
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    yield obj
+            self.pending = True
+
+
+class AntigravityTail:
+    """One per Boost subscription; no SQLite connection or read lock held between polls."""
+    def __init__(self):
+        self.files = {}
+        self.partial = False
+        self.watching = 0
+
+    def poll(self, roots, started, first):
+        self.partial = False
+        paths = set()
+        for root in roots:
+            try:
+                paths.update(selected_files("Antigravity", Path(root)))
+            except OSError:
+                self.partial = True
+        self.watching = len(paths)
+        self.files = {path: cursor for path, cursor in self.files.items() if path in paths}
+        events = []
+        for path in paths:
+            try:
+                stat = path.stat()
+                db = path.suffix == ".db"
+                cursor = self.files.get(path)
+                if (not cursor or cursor.identity != (stat.st_dev, stat.st_ino)
+                        or stat.st_size < cursor.offset):
+                    cursor = self.files[path] = _AgCursor(stat)
+                signature = (stat.st_size, stat.st_mtime_ns)
+                if db:
+                    try:
+                        wal = Path(str(path)+"-wal").stat()
+                        signature += (wal.st_size, wal.st_mtime_ns)
+                    except FileNotFoundError:
+                        pass
+                if first:
+                    if not db:
+                        cursor.offset = stat.st_size
+                    elif max(signature[1::2]) / 1e9 < started-300:
+                        cursor.index = None  # Don't open historical databases on activation.
+                    else:
+                        with contextlib.closing(_ag_open(path)) as conn:
+                            cursor.index = conn.execute("SELECT COALESCE(MAX(idx),-1) FROM gen_metadata").fetchone()[0]
+                    cursor.signature = signature
+                    continue
+                if cursor.signature == signature:
+                    continue
+                cursor.pending, cursor.missing_stamp, cursor.read = False, False, 0
+                rows = (_antigravity_db(path, cursor=cursor) if db else
+                        _antigravity_transcript(path, records=cursor.records(path)))
+                try:
+                    for row in rows:
+                        if dt.datetime.fromisoformat(row["ts"]).timestamp() >= int(started):
+                            row["_path"] = path
+                            events.append(row)
+                except NoMeasuredUsage:
+                    pass
+                cursor.signature = None if cursor.read >= 64 or cursor.pending else signature
+                self.partial |= cursor.pending or cursor.missing_stamp
+            except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+                self.partial = True
+        return events
+
+
+def parse_file(source, path, *, paired=None, cursor=None):
     path = Path(path)
     if source == "Codex":
-        return _codex(path, paired)
+        return _codex(path, paired, cursor)
     if source == "Claude Code":
         return _claude(path)
     if source == "Antigravity":

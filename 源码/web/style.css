@@ -9,8 +9,9 @@ button{padding:.43em .76em}
 button:hover,select:hover,input[type=date]:hover{background:#303031;border-color:#646164}
 button:disabled{cursor:wait;opacity:.55}
 :focus-visible{outline:2px solid #f28d82;outline-offset:3px}
-.skip{position:fixed;z-index:10;left:1rem;top:-4rem;background:#252526;padding:.8rem;color:white}
-.skip:focus{top:1rem}
+.skip[hidden]{display:none}
+.skip{position:fixed;z-index:10;left:1rem;top:1rem;background:var(--panel);padding:.8rem;color:var(--ink);border-radius:6px}
+.skip:focus{outline:2px solid var(--accent-visible);outline-offset:2px}
 .sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .sidebar{position:fixed;inset:0 auto 0 0;width:var(--sidebar);border-right:1px solid #39393a;padding:26px 13px 17px;background:linear-gradient(140deg,#101011,#0b0b0c);display:flex;flex-direction:column;z-index:2}
 .brand{padding:0 11px;white-space:nowrap;font-size:clamp(24px,1.96vw,34px);font-weight:720;letter-spacing:-.045em}

@@ -9,6 +9,39 @@
 .si-mini .si-quota-issue{color:var(--accent-visible);margin-bottom:8px}
 .si-provider,.si-manual {padding:20px}
 .si-provider.si-chosen {border-color:var(--accent-visible)}
+.si-provider-head {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 10px}
+.si-weekly {display:inline-flex;align-items:center;gap:6px;min-height:26px;cursor:pointer;color:var(--muted);font-size:12px}
+.si-weekly:hover,.si-weekly:focus-within {color:var(--ink)}
+.si-weekly input[type=checkbox] {width:15px;height:15px;min-height:0;margin:0;accent-color:var(--accent);cursor:pointer}
+.si-weekly input:focus-visible {outline:2px solid var(--accent-visible);outline-offset:2px}
+.si-ag .si-line{font-size:13px;flex-wrap:wrap;gap:4px 10px;color:var(--muted)}
+.si-ag .si-line b{color:var(--ink);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.si-ag strong+.si-line{margin-top:13px}.si-ag .si-line+.si-line{margin-top:5px}
+.si-ag p{font-size:13px;text-wrap:pretty}
+.si-ag .si-line+p{margin-top:13px}.si-ag-actions{display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.si-ag-actions .link-btn{font-size:13px;min-height:32px;color:var(--accent-visible)}
+.si-ag-actions button:focus-visible{outline:2px solid var(--accent-visible);outline-offset:2px}
+.si-ag-actions button:active{background:var(--soft)}
+#si-ag-import {
+  inset:0;margin:auto;width:min(420px,calc(100vw - 24px));height:fit-content;max-height:calc(100dvh - 24px);
+  padding:clamp(16px,5vw,24px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
+  background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:16px;
+  box-shadow:0 16px 44px #0003;
+}
+#si-ag-import::backdrop {background:#0b0b0e96;backdrop-filter:blur(4px)}
+#si-ag-import h2 {font-size:21px;margin:16px 0 6px;outline:0}
+#si-ag-import p,#si-ag-import small {font-size:13px;color:var(--muted);line-height:1.55;overflow-wrap:anywhere}
+#si-ag-import p {margin:5px 0}
+#si-ag-readings {margin:16px 0}
+#si-ag-readings .si-window {margin:13px 0 0;padding:13px 0 0}
+#si-ag-readings .si-line {flex-wrap:wrap}
+#si-ag-readings .si-window strong {color:var(--accent-visible);font-size:20px}
+#si-ag-response:not(:empty) {background:var(--soft);color:var(--ink);padding:9px 12px;border-radius:8px}
+#si-ag-import footer {margin-top:22px;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+#si-ag-import button {min-height:36px;padding:7px 14px;font-size:14px}
+#si-ag-save {background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+#si-ag-save:hover:enabled {filter:brightness(1.08)}
+#si-ag-import button:focus-visible {outline:2px solid var(--accent-visible);outline-offset:2px}
 .si-provider h2,.si-settings h2,.si-panels h2,.si-mini h2 {font-size:18px;margin:0}
 .si-identity,.si-line,.si-option,.si-presets,.si-colors,.si-window p {display:flex;align-items:center;gap:9px}
 .si-identity {min-width:0;overflow-wrap:anywhere;color:var(--ink)}

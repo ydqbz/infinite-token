@@ -104,11 +104,17 @@ def selected_files(source,path):
         roots=[d for d in (path/"antigravity",path/"antigravity-cli") if d.is_dir()] or [path]
         files=[]
         for root in roots:
-            dbs=list(root.glob("*.db"))+list((root/"conversations").glob("*.db"))
+            # The default App/CLI root may also contain unrelated SQLite stores.
+            # Explicitly selected conversation folders and single DBs still work.
+            dbs=list((root/"conversations").glob("*.db"))
+            if root.name not in ("antigravity","antigravity-cli"):
+                dbs.extend(root.glob("*.db"))
             owners={d.stem for d in dbs}
             files.extend(dbs)
-            for logs in (root/"brain").glob("*/.system_generated/logs"):
-                if logs.parents[1].name in owners:continue
+            for session in (root/"brain").glob("*"):
+                # Avoid opening every log directory each second during Boost.
+                if session.name in owners:continue
+                logs=session/".system_generated/logs"
                 for name in ("transcript_full.jsonl","transcript.jsonl"):
                     if (logs/name).is_file():
                         files.append(logs/name)
