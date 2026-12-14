@@ -16,6 +16,9 @@ from pathlib import Path
 
 import adapters
 import source_paths
+from activity_signals import ActivitySignals
+from signal_records import SignalRecords
+from antigravity_signals import AntigravitySignals
 
 LOG_SOURCES = ("Codex", "Claude Code")
 SOURCES = (*LOG_SOURCES, "Antigravity")
@@ -30,6 +33,45 @@ SKIP_BUDGET = 32 * 1024 * 1024
 FILE_SKIP_LIMIT = 16 * 1024 * 1024
 READ_CHUNK = 128 * 1024
 SEEN_LIMIT = 32768
+
+
+class _DirectoryWatch:
+    """One recursive Windows notification per log root, for names only."""
+    def __init__(self, roots):
+        self.handles = []
+        if os.name != "nt" or not 0 < len(roots) <= 8:
+            return
+        import ctypes
+        self.kernel = ctypes.windll.kernel32
+        start = self.kernel.FindFirstChangeNotificationW
+        start.argtypes = ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint
+        start.restype = ctypes.c_void_p
+        for root in roots:
+            # FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
+            handle = start(str(root), True, 0x03)
+            if handle == ctypes.c_void_p(-1).value:
+                self.close()  # If any root is unsupported, enumerate as usual.
+                return
+            self.handles.append(ctypes.c_void_p(handle))
+
+    def unchanged(self):
+        if not self.handles:
+            return False
+        for handle in self.handles:
+            status = self.kernel.WaitForSingleObject(handle, 0)
+            if status == 258:  # WAIT_TIMEOUT
+                continue
+            if status != 0 or not self.kernel.FindNextChangeNotification(handle):
+                self.close()
+            return False
+        return True
+
+    def close(self):
+        while self.handles:
+            self.kernel.FindCloseChangeNotification(self.handles.pop())
+
+    def __del__(self):
+        self.close()
 
 
 def default_roots(directory):
@@ -167,6 +209,19 @@ class CodexState:
             return event, None
 
 
+def _skip_live(prefix):
+    if not adapters._codex_ignored(prefix):
+        return False
+    event = adapters._PAYLOAD_TYPE.search(prefix)
+    if not event:
+        return True
+    if event[1] == b"function_call":
+        return b"request_user_input" not in prefix
+    if event[1] == b"item_completed":
+        return b"AgentMessage" not in prefix and b"UserMessage" not in prefix
+    return event[1] not in (b"task_started", b"task_complete", b"turn_aborted", b"user_message")
+
+
 class Cursor:
     def __init__(self, source, path, stat, offset):
         self.source = source
@@ -177,16 +232,25 @@ class Cursor:
         self.initialized = offset == 0
         self.baselined = False
         self.codex = CodexState(path) if source == "Codex" else None
+        self.records = SignalRecords()
         self.line = bytearray()
         self.discard = False
         self.anchor = b""
 
-    def decode(self, line, start_after):
-        if not line.strip() or (self.codex and adapters._codex_ignored(line[:1024])):
+    def decode(self, line, start_after, signals=None):
+        skip = _skip_live if signals is not None else adapters._codex_ignored
+        if not line.strip() or (self.codex and skip(line[:1024])):
             return
         obj = json.loads(line)
         if not isinstance(obj, dict):
             return
+        if signals is not None or obj.get("type") == "session_meta":
+            owner = self.codex.owner if self.codex else self.path.stem
+            model = self.codex.model if self.codex else ""
+            for event in self.records.parse(obj, self.source, owner, model):
+                if signals is not None and not (self.codex and self.codex.parent and
+                                                event[2] < (self.codex.fork_time or 0)):
+                    signals.observe(self.source, *event)
         if self.codex:
             return self.codex.parse(obj, start_after)
         event = adapters.claude_metering_record(obj, self.path)
@@ -204,6 +268,9 @@ class LiveUsage:
         self._clear()
 
     def _clear(self):
+        if getattr(self, "_watch", None):
+            self._watch.close()
+        self._watch = None
         self.started = None
         self.last_poll = None
         self.discovery = None
@@ -217,6 +284,8 @@ class LiveUsage:
         self.bytes_read = 0
         self.rotation = 0
         self.ag = adapters.AntigravityTail()
+        self.ag_signals = AntigravitySignals()
+        self.signals = ActivitySignals()
         self.changed = set()
 
     def stop(self):
@@ -229,6 +298,11 @@ class LiveUsage:
         present = set()
         known_dirs = set()
         direct_files = set()
+        # Arm before the walk so files created during discovery remain visible.
+        if self._watch:
+            self._watch.close()
+        self._watch = _DirectoryWatch({Path(p) for source in LOG_SOURCES
+                                       for p in self.roots.get(source, []) if Path(p).is_dir()})
         for source in LOG_SOURCES:
             for root in self.roots.get(source, []):
                 root = Path(root)
@@ -273,6 +347,19 @@ class LiveUsage:
         # Appending to an existing file need not change its directory's mtime.
         # Windows directory listings can keep a stale size while the writer
         # holds its handle open, even after the bytes are readable.
+        if self._watch.unchanged():
+            # Even a cold session can resume with its writer still open. Check
+            # file sizes directly every second; _tail already checks hot files.
+            for key, cursor in self.files.items():
+                if key in self.hot:
+                    continue
+                try:
+                    stat = cursor.path.stat()
+                except OSError:
+                    continue
+                if stat.st_size != cursor.offset or stat.st_mtime_ns != cursor.mtime_ns:
+                    self.hot.add(key)
+            return
         pending = list(self.known_dirs)
         while pending:
             source, folder = pending.pop()
@@ -320,7 +407,8 @@ class LiveUsage:
 
     def _consume(self, cursor, line, bucket):
         try:
-            pair = cursor.decode(line, self.started if bucket is not None else None)
+            pair = cursor.decode(line, self.started if bucket is not None else None,
+                                 self.signals if bucket is not None else None)
             if not pair:
                 return
             event, alias = pair
@@ -328,6 +416,9 @@ class LiveUsage:
             added = self._remember(event, alias)
             if bucket is not None and added and (continuation or (_seconds(event["ts"]) or 0) >= int(self.started)):
                 self._record(bucket, cursor.source, cursor.path, event, added)
+                if not cursor.records.ignored and not event.get("agent_id"):
+                    self.signals.observe(cursor.source, event["session"], "usage",
+                                         _seconds(event["ts"]), event["model"])
         except (ValueError, UnicodeError, KeyError, TypeError, OverflowError):
             self.partial = True
 
@@ -392,7 +483,7 @@ class LiveUsage:
                         cursor.line.clear()
                         cursor.discard = True
                         self.partial = True
-                    elif not cursor.line and cursor.codex and adapters._codex_ignored(block[:1024]):
+                    elif not cursor.line and cursor.codex and _skip_live(block[:1024]):
                         cursor.discard = True
                     else:
                         cursor.line.extend(block)
@@ -419,6 +510,7 @@ class LiveUsage:
             first = self.started is None
             if first:
                 self.started = now
+            self.signals.started, self.signals.now = self.started, now
             self.last_poll = mono
             self.partial = False
             if first or mono-self.discovery >= DISCOVERY_INTERVAL:
@@ -446,10 +538,18 @@ class LiveUsage:
                         self.hot.discard(key)
                     except OSError:
                         self.partial = True
-            for event in self.ag.poll(self.roots.get("Antigravity", []), self.started, first):
+            # Both observations use the same file revisions. Read explicit
+            # transitions before the batch's usage fallback so an older step
+            # isn't discarded just because its token report committed too.
+            ag_usage = self.ag.poll(self.roots.get("Antigravity", []), self.started, first)
+            for signal in self.ag_signals.poll(self.roots.get("Antigravity", []), now, first, files=self.ag.files):
+                self.signals.observe("Antigravity", *signal)
+            for event in ag_usage:
                 added = self._remember(event, None)
                 if added and (_seconds(event["ts"]) or 0) >= int(self.started):
                     self._record(observation["usage"], "Antigravity", event["_path"], event, added)
+                    self.signals.observe("Antigravity", event["session"], "usage",
+                                         _seconds(event["ts"]), event["model"])
             self.partial |= self.ag.partial
             if self.changed and self.on_usage:
                 self.on_usage(self.changed)
@@ -466,7 +566,8 @@ class LiveUsage:
                 points.append({"second": stamp, "tokens": sum(v["tokens"] for v in models),
                                "models": models, "partial": observation["partial"]})
             return {"second": second, "started": int(self.started), "points": points, "sources": list(SOURCES if self.ag.watching else LOG_SOURCES),
-                    "watching": len(self.hot) + self.ag.watching, "partial": self.partial}
+                    "watching": len(self.hot) + self.ag.watching, "partial": self.partial,
+                    "activity": self.signals.snapshot()}
 
 
 class LiveMonitors:

@@ -17,6 +17,69 @@ AUDITED_THROUGH = "2026-12-09"
 RELEASES = {model: ("2026-11-17", CHANGELOG) for model in ("gpt-6.2-astra", "gpt-6.2-sol")}
 RELEASES["gpt-6.3-astra"] = ("2026-12-11", CHANGELOG)
 
+# Display only. Keep separate from RELEASES, which is also used to decide
+# historical billing eligibility and to invalidate ledger generations.
+# Dates refer to the first public API announcement for the exact ID, not
+# the model snapshot suffix, last price check or subsequent GA upgrade.
+CLAUDE_LOG = "https://platform.claude.com/docs/en/release-notes/overview"
+GEMINI_LOG = "https://aistudio.google.com/docs/changelog"
+DEEPSEEK_LOG = "https://api-docs.deepseek.com/updates/"
+CATALOG_RELEASES = {
+    **RELEASES,
+    "gpt-6.1-terra": ("2026-10-26", CHANGELOG),
+    "gpt-6.1-sol": ("2026-09-29", CHANGELOG),
+    "gpt-6-sol": ("2026-09-22", CHANGELOG),
+    "gpt-6-luna": ("2026-09-22", CHANGELOG),
+    "gpt-6-astra": ("2026-09-03", CHANGELOG),
+    "gpt-5.6-sol": ("2026-07-09", CHANGELOG),
+    "gpt-5.6-terra": ("2026-07-09", CHANGELOG),
+    "gpt-5.6-luna": ("2026-07-09", CHANGELOG),
+    "gpt-5.5": ("2026-04-24", CHANGELOG),
+    "gpt-5.5-pro": ("2026-04-24", CHANGELOG),
+    "gpt-5.4-mini": ("2026-03-17", CHANGELOG),
+    "gpt-5.4-nano": ("2026-03-17", CHANGELOG),
+    "gpt-5.4": ("2026-03-05", CHANGELOG),
+    "gpt-5.4-pro": ("2026-03-05", CHANGELOG),
+    "gpt-5.2": ("2025-12-11", CHANGELOG),
+    "gpt-5.2-pro": ("2025-12-11", "https://openai.com/index/introducing-gpt-5-2/"),
+    "gpt-5.1": ("2025-11-13", CHANGELOG),
+    "gpt-4.1": ("2025-04-14", CHANGELOG),
+    "gpt-4.1-mini": ("2025-04-14", CHANGELOG),
+    "gpt-4o-mini": ("2024-07-18", CHANGELOG),
+    "gpt-4o": ("2024-05-13", CHANGELOG),
+    "claude-fable-5-2": ("2026-11-09", CLAUDE_LOG),
+    "claude-mythos-5-2": ("2026-11-09", CLAUDE_LOG),
+    "claude-haiku-5-5": ("2026-10-07", CLAUDE_LOG),
+    "claude-sonnet-5-5": ("2026-09-28", CLAUDE_LOG),
+    "claude-opus-5-5": ("2026-09-22", CLAUDE_LOG),
+    "claude-fable-5-1": ("2026-09-01", CLAUDE_LOG),
+    "claude-mythos-5-1": ("2026-09-01", CLAUDE_LOG),
+    "claude-opus-5": ("2026-07-24", CLAUDE_LOG),
+    "claude-sonnet-5": ("2026-06-30", CLAUDE_LOG),
+    "claude-fable-5": ("2026-06-09", CLAUDE_LOG),
+    "claude-mythos-5": ("2026-06-09", CLAUDE_LOG),
+    "claude-opus-4-8": ("2026-05-28", CLAUDE_LOG),
+    "claude-opus-4-7": ("2026-04-16", CLAUDE_LOG),
+    "claude-sonnet-4-6": ("2026-02-17", CLAUDE_LOG),
+    "claude-opus-4-6": ("2026-02-05", CLAUDE_LOG),
+    "claude-opus-4-5-20251101": ("2025-11-24", CLAUDE_LOG),
+    "claude-haiku-4-5": ("2025-10-15", CLAUDE_LOG),
+    "claude-haiku-4-5-20251001": ("2025-10-15", CLAUDE_LOG),
+    "gemini-4-neon": ("2026-11-18", GEMINI_LOG),
+    "gemini-4-hydrogen": ("2026-11-12", GEMINI_LOG),
+    "gemini-4-carbon": ("2026-11-10", GEMINI_LOG),
+    "gemini-4-argon": ("2026-10-13", GEMINI_LOG),
+    "gemini-3.8-flash": ("2026-09-02", GEMINI_LOG),
+    "gemini-3.6-flash": ("2026-07-21", GEMINI_LOG),
+    "gemini-3.5-flash-lite": ("2026-07-21", GEMINI_LOG),
+    "gemini-3.1-flash-lite": ("2026-05-07", GEMINI_LOG),
+    "gemini-3.1-pro-preview": ("2026-02-19", GEMINI_LOG),
+    "gemini-3-flash-preview": ("2025-12-17", GEMINI_LOG),
+    "gemini-2.5-flash-lite": ("2025-07-22", GEMINI_LOG),
+    "deepseek-flash": ("2026-09-10", DEEPSEEK_LOG),
+    "deepseek-v4-pro": ("2026-04-24", DEEPSEEK_LOG),
+}
+
 
 def schedules(seeds):
     rows = []

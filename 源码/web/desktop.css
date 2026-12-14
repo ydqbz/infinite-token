@@ -52,3 +52,54 @@
   font-size:13px;color:var(--ink);background-color:var(--soft);padding-block:5px}
 .desktop-field select:focus-visible {outline:2px solid var(--accent-visible);outline-offset:2px}
 .desktop-panel .desktop-help {font-size:12px;line-height:1.65;margin:9px 0 2px;color:var(--muted)}
+#desktop-options {grid-column:1/-1;container-type:inline-size}
+#desktop-system+.si-preferences {grid-column:auto;align-self:stretch}
+.desktop-config {display:grid;grid-template-columns:minmax(0,1.13fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);padding-top:13px}
+.desktop-behavior,.desktop-layout {min-width:0}
+.desktop-behavior .si-option:first-of-type {margin-top:0}
+.desktop-behavior .si-option {padding:11px 0}
+.desktop-behavior .si-option:last-child {padding-bottom:0}
+.desktop-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.desktop-pair .desktop-field,.desktop-pair .desktop-field:first-of-type {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;border:0;padding:0;margin:0}
+.desktop-pair .desktop-field select {width:100%;max-width:none;min-height:36px}
+.desktop-pair b,.desktop-rate b {font-size:13px;font-weight:550}
+.desktop-layout [hidden] {display:none}
+.desktop-layout-head,.desktop-rate {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:15px}
+.desktop-layout-head span {font-size:12px;color:var(--muted)}
+.desktop-choice {display:inline-flex;gap:2px;border-radius:9px;background:var(--soft);padding:3px}
+.desktop-choice button {border:0;border-radius:7px;background:none;color:var(--muted);font:500 13px var(--interface-font);padding:6px 12px}
+.desktop-choice button:hover {color:var(--ink)}
+.desktop-choice button[aria-pressed=true] {background:var(--panel);color:var(--accent-visible);box-shadow:0 1px 4px #0002,0 0 0 1px var(--line)}
+.desktop-choice button:focus-visible {outline:2px solid var(--accent-visible);outline-offset:1px}
+#desktop-preview {
+  --meter-panel:var(--panel);--meter-ink:var(--ink);--meter-muted:var(--muted);
+  --meter-line:color-mix(in srgb,var(--meter-ink) 19%,var(--meter-panel));color:var(--accent-visible);
+  display:grid;justify-items:center;align-items:center;margin:11px 0 17px;
+  min-height:90px;padding:15px 6px;border-radius:12px;border:1px solid var(--line);
+  background:radial-gradient(ellipse at 50% 100%,color-mix(in srgb,var(--accent) 15%,transparent),transparent 80%),var(--soft)
+}
+#desktop-preview[data-face=light] {--meter-panel:#f9f8fb;--meter-ink:#18171a;--meter-muted:#58565c;color:color-mix(in srgb,var(--accent) 66%,#101017)}
+#desktop-preview[data-face=dark] {--meter-panel:#252229;--meter-ink:#f8f8fb;--meter-muted:#c2c0c7;color:color-mix(in srgb,var(--accent) 54%,white)}
+#desktop-preview svg {display:block;width:min(100%,515px);height:auto;filter:drop-shadow(0 3px 5px #0002)}
+#desktop-preview text {font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
+.desktop-signals {border-top:1px solid var(--line);margin-top:18px}
+.desktop-signals .si-option {margin:0;padding:0;border:0}
+.desktop-signals .si-option:first-of-type {margin:0}
+.desktop-signals .si-option+.si-option {margin-top:13px}
+.desktop-signals button[role=switch]:focus-visible {outline:2px solid var(--accent-visible);outline-offset:3px}
+.desktop-signal-key {display:flex;flex-wrap:wrap;gap:9px 17px;margin-top:13px;font-size:12px;color:var(--muted)}
+.desktop-signal-key span {display:inline-flex;align-items:center;gap:6px}
+.desktop-signal-key svg,.desktop-signal-key i {width:15px;height:15px;flex:none}
+.desktop-signal-key i {border:2px solid var(--accent-visible);border-radius:50%;background:var(--tint-panel);box-shadow:0 0 6px var(--accent-visible)}
+@media (prefers-reduced-motion:no-preference){
+  :root:not([data-motion=off]) #desktop-preview .desktop-halo.breathing {animation:desktop-breathe 2.3s ease-in-out 2}
+}
+@keyframes desktop-breathe {50%{opacity:.34}}
+@container (max-width: 775px){
+  .desktop-config {grid-template-columns:1fr}
+  #desktop-preview {min-height:76px;padding-inline:1px}
+}
+@container (max-width: 335px){
+  .desktop-pair {grid-template-columns:1fr}
+  .desktop-choice button {padding-inline:7px}
+}

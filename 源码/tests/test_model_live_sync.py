@@ -71,17 +71,33 @@ class ModelLedgerSyncTests(unittest.TestCase):
         self.assertEqual(self.app.data(self.today,7)["unmeteredAntigravity"],[])
 
     def test_antigravity_thinking_levels_only_for_documented_model(self):
+        for base in ("gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-3.6-flash"):
+            for level in ("low", "medium", "high", "xhigh", "extra"):
+                label = base + "-" + level
+                self.assertEqual(adapters.antigravity_model_id(label), base)
+                self.assertEqual(pricing.canonical_model(label), label)
+        self.assertEqual(adapters.antigravity_model_id("Gemini 4 Hydrogen (XHigh)"), "gemini-4-hydrogen")
+        self.assertEqual(adapters.antigravity_model_id("Claude Sonnet 4.6 (Thinking)"), "claude-sonnet-4-6")
         base = "gemini-4-hydrogen"
-        for level in ("low", "medium", "high", "xhigh", "extra"):
-            label = base + "-" + level
-            self.assertEqual(adapters.antigravity_model_id(label), base)
-            self.assertEqual(pricing.canonical_model(label), label)
         for label in (base + "-medium-preview", "gemini-99-demo-medium", base + "-lite"):
             self.assertEqual(adapters.antigravity_model_id(label), label)
         self.log.write_text(json.dumps(dict(type="PLANNER_RESPONSE", created_at=self.now.isoformat(),
             model_id=base+"-medium", input_tokens=32, output_tokens=2))+"\n", encoding="utf8")
         self.assertEqual(adapters.antigravity_models(self.log), {base})
         self.assertEqual(next(adapters.parse_file("Antigravity", self.log))["model"], base)
+
+    def test_antigravity_incremental_import_preserves_unchanged_flow_revisions(self):
+        self.record(input_tokens=40, output_tokens=10)
+        self.scan()
+        with self.app.db() as db:
+            rev1 = db.execute("SELECT revision FROM flow_days WHERE day=?", (self.today,)).fetchone()[0]
+        second = dict(type="PLANNER_RESPONSE", response_id="qb", model_id="gemini-4-argon-high",
+                      created_at=self.now.isoformat(), input_tokens=20, output_tokens=5)
+        self.log.write_text(self.log.read_text("utf8") + json.dumps(second) + "\n", encoding="utf8")
+        self.scan()
+        with self.app.db() as db:
+            rev2 = db.execute("SELECT revision FROM flow_days WHERE day=?", (self.today,)).fetchone()[0]
+        self.assertEqual(rev2 - rev1, 1)
 
     def test_requote_legacy_antigravity_without_source_file(self):
         base = "gemini-4-hydrogen"

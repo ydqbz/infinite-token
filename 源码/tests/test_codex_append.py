@@ -86,6 +86,56 @@ class AppendTests(unittest.TestCase):
             self.assertEqual(price.call_count,1)
         self.compare()
 
+    def test_scheduled_scan_resumes_both_usage_and_topic_after_a_partial_tail(self):
+        msg = lambda text: dict(type="event_msg",payload=dict(type="user_message",message=text))
+        with self.path.open("ab") as f:
+            f.write(lines(msg("统计每周销量"),native("1",500)))
+        with patch.dict(os.environ, {"CODEX_HOME":str(self.root)}), \
+                patch("adapters.discover",return_value={"Codex":[self.path]}), \
+                patch("extra_sources.discover",return_value={}):
+            self.app._scan(incremental=True)
+            prior = self.path.stat().st_size
+            self.assertEqual(self.app._topic_cursors[self.path].offset,prior)
+            latest = lines(msg("比较退货数量"))
+            with self.path.open("ab") as f:
+                f.write(lines(native("2",600))+latest[:-6])
+            starts=[]
+            original=adapters.AppendCheckpoint.begin
+            def trace(checkpoint, stream):
+                original(checkpoint,stream)
+                starts.append(stream.tell())
+            with patch.object(adapters.AppendCheckpoint,"begin",trace):
+                self.app._scan(incremental=True)
+            self.assertEqual(starts,[prior,prior])
+            self.assertNotIn(self.path,self.app._topic_cursors)
+            with self.path.open("ab") as f:
+                f.write(latest[-6:]+lines(native("3",100)))
+            self.app._scan(incremental=True)
+            self.compare()
+            with self.app.db() as db:
+                self.assertIn("退货数量",db.execute("SELECT summary FROM session_descriptions WHERE session='s'").fetchone()[0])
+            with self.path.open("ab") as f:
+                f.write(lines(native("4",120)))
+            starts.clear()
+            with patch.object(adapters.AppendCheckpoint,"begin",trace):
+                self.app._scan()
+            self.assertEqual(starts,[0])
+            self.compare()
+
+    def test_newest_logs_keep_checkpoints_in_a_large_scan(self):
+        paths=[]
+        for n in range(15):
+            path=self.root/f"log-{n}.jsonl"
+            path.write_bytes(lines(self.header,context(),native(str(n),n+1)))
+            os.utime(path,(1700000000+n,1700000000+n))
+            paths.append(path)
+        with patch.dict(os.environ, {"CODEX_HOME":str(self.root)}), \
+                patch("adapters.discover",return_value={"Codex":paths}), \
+                patch("extra_sources.discover",return_value={}):
+            self.app._scan(incremental=True)
+        self.assertEqual(set(self.app._codex_cursors),set(paths[-12:]))
+        self.assertEqual(set(self.app._topic_cursors),set(paths[-12:]))
+
     def test_context_cumulative_reset_and_restart(self):
         for block in [(report(4,1),), (context("b","gpt-5.5"),report(4,2),report(9,3)),
                       (report(2,4),)]:

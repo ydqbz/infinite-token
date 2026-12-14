@@ -78,7 +78,9 @@ def related_files(source, path):
 @contextlib.contextmanager
 def _stream(path):
     if path.suffix not in (".zst",".zstd"):
-        with path.open("rb") as stream:
+        # Large JSONL records often contain multi-megabyte tool output. Avoid
+        # thousands of small system reads on the initial sequential pass.
+        with path.open("rb", buffering=128*1024) as stream:
             yield stream
         return
     try:
@@ -255,18 +257,14 @@ class ReplayCodex(Exception):
     """A following report changed a tentative reverse-order assignment."""
 
 
-class CodexCursor:
-    """In-process checkpoint for an append-only JSONL. Never store log text."""
+class AppendCheckpoint:
+    """Resume a local JSONL only when the file and sampled prefix still match."""
     def __init__(self):
         self.identity = None
         self.size = self.offset = 0
         self.partial = None
         self.context = None
-        self.emitted = set()
-        self.pending = []
-        self.signatures = {}
-        self.unpaired = {}
-        self.tentative = set()
+        self.resumed = False
 
     @staticmethod
     def identity_for(stat):
@@ -290,6 +288,7 @@ class CodexCursor:
                 and self.fingerprint == self._fingerprint(stream, self.size)):
             self.__init__()
         self.identity = identity
+        self.resumed = self.offset > 0
         self.partial = None
         stream.seek(self.offset)
 
@@ -302,6 +301,17 @@ class CodexCursor:
         self.mtime = stat.st_mtime_ns
         self.offset = size if self.partial is None else self.partial
         self.fingerprint = self._fingerprint(stream, size)
+
+
+class CodexCursor(AppendCheckpoint):
+    """In-process usage checkpoint. Never store log text."""
+    def __init__(self):
+        super().__init__()
+        self.emitted = set()
+        self.pending = []
+        self.signatures = {}
+        self.unpaired = {}
+        self.tentative = set()
 
 
 def _codex(path, paired=None, cursor=None):
@@ -684,14 +694,46 @@ def _ag_open(path):
     return sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.15)
 
 
+_AG_DOCUMENTED_MODELS = (
+    "gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon",
+    "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+)
+_AG_MODEL_SUFFIX_RE = re.compile(
+    r"(?:models/)?(" + "|".join(map(re.escape, _AG_DOCUMENTED_MODELS)) + r")(?:-(?:low|medium|high|xhigh|extra))?"
+)
+_AG_DISPLAY_ALIASES = {
+    "gemini 4 hydrogen": "gemini-4-hydrogen",
+    "gemini 4 argon": "gemini-4-argon",
+    "gemini 4 carbon": "gemini-4-carbon",
+    "gemini 4 neon": "gemini-4-neon",
+    "gemini 3.1 pro": "gemini-3.1-pro-preview",
+    "gemini 3.1 pro preview": "gemini-3.1-pro-preview",
+    "gemini 3 flash": "gemini-3-flash-preview",
+    "gemini 3.6 flash": "gemini-3.6-flash",
+    "gemini 3.8 flash": "gemini-3.8-flash",
+    "claude sonnet 4.6": "claude-sonnet-4-6",
+    "claude opus 4.6": "claude-opus-4-6",
+    "claude sonnet 4.5": "claude-sonnet-4-5",
+    "claude haiku 4.5": "claude-haiku-4-5",
+}
+
+
 def antigravity_model_id(model):
     # The App sometimes appends the thinking level to the transcript ID.
     # https://antigravity.google/docs/models/ and https://aistudio.google.com/models/hydrogen
     # Keep this local to Antigravity. Never strip an arbitrary model/version suffix.
-    if isinstance(model, str) and re.fullmatch(
-        r"(?:models/)?gemini-4-hydrogen-(?:low|medium|high|xhigh|extra)", model
-    ):
-        return "gemini-4-hydrogen"
+    if not isinstance(model, str):
+        return model
+    match = _AG_MODEL_SUFFIX_RE.fullmatch(model)
+    if match:
+        return match[1]
+    if model in ("claude-sonnet-4-6-thinking", "claude-opus-4-6-thinking"):
+        return model.removesuffix("-thinking")
+    cleaned = re.sub(r"\s*\((?:low|medium|high|xhigh|extra(?: high)?|thinking)\)\s*$", "", model.strip(), flags=re.I)
+    if cleaned.lower() in _AG_DISPLAY_ALIASES:
+        return _AG_DISPLAY_ALIASES[cleaned.lower()]
     return model
 
 
@@ -715,6 +757,7 @@ def _antigravity_db(path, *, cursor=None):
     # 292f84c4881560a3a77c492b2409b45fa56ac4a1. Field 1 is a model enum.
     detail = "Antigravity CLI" if "antigravity-cli" in path.parts else "Antigravity App"
     emitted = False
+    missing_stamp = False
     with contextlib.closing(_ag_open(path)) as conn:
         step_times = None
         if cursor is None:
@@ -763,13 +806,14 @@ def _antigravity_db(path, *, cursor=None):
                 if step_times is None:
                     step_times = _ag_step_times(conn, recent=cursor is not None)
                 stamp = step_times.get(hashlib.sha256(chat[4]).digest())
-            if not stamp and cursor is not None:
-                # The matching step may commit one transaction after generation.
-                cursor.retry(idx)
-                cursor.missing_stamp = True
-                continue
             if not stamp:
-                raise UnsupportedFormat("有Antigravity用量但缺少可信的逐次生成时间")
+                if cursor is not None:
+                    # The matching step may commit one transaction after generation.
+                    cursor.retry(idx)
+                    cursor.missing_stamp = True
+                else:
+                    missing_stamp = True
+                continue
             seconds, nanos = stamp
             ts = dt.datetime.fromtimestamp(seconds, dt.timezone.utc).replace(microsecond=nanos // 1000).isoformat()
             model = _ag_model(chat)
@@ -780,6 +824,8 @@ def _antigravity_db(path, *, cursor=None):
                        write5=0,write1h=0,unknown_write=written,total=total,
                        complete=True,single_request=True,detail=detail,has_response_id=bool(rid))
     if not emitted:
+        if missing_stamp:
+            raise UnsupportedFormat("有Antigravity用量但缺少可信的逐次生成时间")
         raise NoMeasuredUsage("会话数据库没有带用量的模型生成记录")
 
 
@@ -926,7 +972,13 @@ class AntigravityTail:
                         cursor.index = None  # Don't open historical databases on activation.
                     else:
                         with contextlib.closing(_ag_open(path)) as conn:
-                            cursor.index = conn.execute("SELECT COALESCE(MAX(idx),-1) FROM gen_metadata").fetchone()[0]
+                            tail = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 4").fetchall()
+                            cursor.index = tail[0][0] if tail else -1
+                            for idx, blob in tail:
+                                chat = _wire(_wire(blob).get(1))
+                                usage = _wire(chat.get(4))
+                                if not any(_integer(usage.get(k)) for k in (2,3,4,5,9,10)):
+                                    cursor.retry(idx)
                     cursor.signature = signature
                     continue
                 if cursor.signature == signature:

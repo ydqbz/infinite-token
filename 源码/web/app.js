@@ -53,10 +53,11 @@ function pageArrow(step, attrs) {
   const path = step < 0 ? "m10.5 3-5 5 5 5" : "m5.5 3 5 5-5 5";
   return `<button type="button" class="tiny page-arrow" ${attrs}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg></button>`;
 }
-function listPage(id, scope, items, label) {
+function listPage(id, scope, items, label, selectedIndex = -1) {
   const size = 10, pages = Math.max(1, Math.ceil(items.length / size));
   const previous = listCursors.get(id);
-  const page = previous?.scope === scope ? Math.min(previous.page, pages - 1) : 0;
+  const page = previous?.scope !== scope ? 0 : selectedIndex >= 0
+    ? Math.floor(selectedIndex / size) : Math.min(previous.page, pages - 1);
   listCursors.set(id, {scope, page, pages});
   const start = page * size, end = Math.min(start + size, items.length);
   const arrow = (step, text, disabled) => pageArrow(step,
@@ -90,7 +91,7 @@ function selectView(view){
   if(view==="models"&&state.view!==view&&!state.data?.status?.scanning&&
       Date.now()-Date.parse(state.data?.status?.updated||"1970-01-01")>15000){
     // Catch records written before opening the live subscription.
-    get("/api/scan",{method:"POST",headers:{"X-Infinite-Token":"1"}}).then(()=>load()).catch(()=>toast("暂时无法读取新用量，可点刷新重试"));
+    get("/api/scan",{method:"POST",headers:{"X-Infinite-Token":"1","X-Infinite-Incremental":"1"}}).then(()=>load()).catch(()=>toast("暂时无法读取新用量，可点刷新重试"));
   }
   state.view=view;
   if(location.hash.slice(1)!==view) location.hash=view;
@@ -137,6 +138,7 @@ async function load(){
 }
 window.addEventListener("usage-change",event=>{
   // The live stream only sends a revision; all costs still come from a committed ledger.
+  if(window.InfiniteDesktop?.deferUsage(event.detail))return;
   if(!loading&&state.data&&event.detail!==state.data.status?.changeId)load();
 });
 function pickDate(value,reset){
@@ -397,6 +399,7 @@ document.addEventListener("click",e=>{
   if(k.pageList){
     const cursor=listCursors.get(k.pageList);
     if(!cursor)return;
+    if(k.pageList==="price-catalog")panels.priceModel="";
     cursor.page=Math.max(0,Math.min(cursor.pages-1,cursor.page+Number(k.pageStep)));
     const inDrawer=$("drawer-body").contains(b);
     const container=inDrawer?$("drawer-body"):$("content");

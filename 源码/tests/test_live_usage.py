@@ -196,6 +196,34 @@ class LiveTests(unittest.TestCase):
                 writer.flush()
                 self.assertEqual(self.live.sample()["points"][-1]["tokens"], 100)
 
+    @unittest.skipUnless(os.name == "nt", "Windows directory notifications")
+    def test_idle_skips_tree_and_releases_root_handles(self):
+        for i in range(12):
+            (self.c / str(i)).mkdir()
+        self.live.sample()
+        watch = self.live._watch
+        self.assertEqual(len(watch.handles), 2)
+        with patch("live_usage.os.scandir", side_effect=AssertionError("rescanned idle tree")):
+            self.assertEqual(self.tick()["tokens"], 0)
+        write(self.c / "11" / "new.jsonl", self.native("new", 15))
+        self.assertEqual(self.tick()["tokens"], 15)
+        self.tick(8)
+        self.assertEqual(watch.handles, [])
+        replacement = self.live._watch
+        self.live.stop()
+        self.assertEqual(replacement.handles, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory notifications")
+    def test_failed_notification_resumes_enumeration_immediately(self):
+        self.live.sample()
+        watch = self.live._watch
+        write(self.roll, self.native("new", 13))
+        with patch.object(watch.kernel, "WaitForSingleObject", return_value=-1):
+            self.assertEqual(self.tick()["tokens"], 13)
+        self.assertEqual(watch.handles, [])
+        write(self.c / "another.jsonl", self.native("another", 27))
+        self.assertEqual(self.tick()["tokens"], 27)
+
     def test_disappearing_entry_does_not_hide_resumed_sibling(self):
         self.roll.touch()
         os.utime(self.roll, (self.now - 600, self.now - 600))

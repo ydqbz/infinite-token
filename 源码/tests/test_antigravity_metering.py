@@ -202,6 +202,23 @@ class AntigravityMeteringTests(unittest.TestCase):
         self.assertEqual(event["total"], 36)
         self.assertEqual(watcher.poll(roots, self.now, False), [])
 
+    def test_valid_rows_survive_single_incomplete_generation_and_existing_placeholder(self):
+        db = self.create()
+        self.write(db, usage(b"done"), step(usage(b"done"), b"done", self.now))
+        self.write(db, usage(b"pending", 11), None)
+        rows = self.parse()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["total"], 36)
+
+        with db:
+            db.execute("INSERT INTO gen_metadata(data) VALUES(?)", (generation(field(1, 1526)),))
+        self.assertEqual(self.tick()["tokens"], 0)
+        with db:
+            db.execute("UPDATE gen_metadata SET data=? WHERE idx=3", (generation(usage(b"late", 19)),))
+            db.execute("INSERT INTO steps(metadata) VALUES(?)", (step(usage(b"late", 19), b"late", self.now),))
+        self.assertEqual(self.tick()["tokens"], 26)
+        self.assertEqual(self.tick()["tokens"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

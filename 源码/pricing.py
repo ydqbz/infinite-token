@@ -10,11 +10,13 @@ import os
 import re
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bisect import bisect_right
 from http.client import HTTPException
 from pathlib import Path
 from sys import float_info
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from html import unescape
@@ -122,6 +124,18 @@ def _seed():
         threshold=200000, long=(4, 18, .40))
     add("Google", "gemini-3-flash-preview", GOOGLE_FIELDS, (.50, 3, .05))
     add("Google", "gemini-3.5-flash-lite", GOOGLE_FIELDS, (.30, 2.5, .03))
+    for model, values in (
+        ("gemini-4-hydrogen", (1.5, 7.5, .075)),
+        ("gemini-4-argon", (4, 20, .20)),
+        ("gemini-4-carbon", (4, 20, .20)),
+        ("gemini-4-neon", (3, 15, .15)),
+        ("gemini-3.6-flash", (.75, 3.75, .075)),
+        ("gemini-3.8-flash", (.75, 3.75, .075)),
+        ("gemini-3.1-flash-lite", (.25, 1.5, .025)),
+        ("gemini-2.5-flash-lite", (.10, .40, .01)),
+    ):
+        add("Google", model, GOOGLE_FIELDS, values)
+        rows[-1].update(checked="2026-12-13", url=URLS["Google"] + "#" + model)
     add("DeepSeek", "deepseek-flash", GOOGLE_FIELDS, (.15, .6, .003),
         title="DeepSeek-V4.1-Flash")
     rows[-1]["peak"] = dict(input=.30, cached=.006, output=1.20)
@@ -485,21 +499,37 @@ def _fetch(url):
     }
     # The canonical page also serves Markdown through content negotiation.
     for endpoint in ((url,) if url == URLS["DeepSeek"] else (url + ".md", url)):
-        try:
-            with urlopen(Request(endpoint, headers=headers), timeout=8) as response:
-                final = urlsplit(response.geturl())
-                if final.scheme != "https" or final.hostname != urlsplit(url).hostname:
-                    raise ValueError("官网重定向至其他站点")
-                raw = response.read(2_000_001)
-            if len(raw) > 2_000_000:
-                raise ValueError("价格页超出读取上限")
-            text = raw.decode("utf-8")
-            if text.lstrip().startswith("<") and url != URLS["DeepSeek"]:
-                raise ValueError("官网未返回可验证的Markdown价目")
-            return text
-        except (OSError, ValueError, HTTPException):
-            if endpoint == url:
-                raise
+        for attempt in range(2):
+            try:
+                with urlopen(Request(endpoint, headers=headers), timeout=12) as response:
+                    final = urlsplit(response.geturl())
+                    if final.scheme != "https" or final.hostname != urlsplit(url).hostname:
+                        raise ValueError("官网重定向至其他站点")
+                    raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ValueError("价格页超出读取上限")
+                text = raw.decode("utf-8")
+                if text.lstrip().startswith("<") and url != URLS["DeepSeek"]:
+                    raise ValueError("官网未返回可验证的Markdown价目")
+                return text
+            except HTTPError as exc:
+                if exc.code in (408, 429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(.35)
+                    continue
+                if endpoint == url:
+                    raise
+                break
+            except (OSError, HTTPException):
+                if attempt == 0:
+                    time.sleep(.35)
+                    continue
+                if endpoint == url:
+                    raise
+                break
+            except ValueError:
+                if endpoint == url:
+                    raise
+                break
 
 
 def _dollars(cell):

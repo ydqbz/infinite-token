@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from app import needs_refresh
 from ledger import Ledger, ZONE
+import historical_rates
 import pricing
 
 SHORT = """### Standard pricing data
@@ -43,6 +44,21 @@ class ModelDiscoveryTests(unittest.TestCase):
             event = dict(input=n, cached=10, write30=10, write12h=10, output=20,
                          total=n+50, complete=True, single_request=True)
             self.assertEqual([i["rate"] for i in pricing.quote_row(event, row)["items"]], rates)
+
+    def test_catalog_release_metadata_is_not_billing_evidence(self):
+        for day, url in historical_rates.CATALOG_RELEASES.values():
+            self.assertEqual(dt.date.fromisoformat(day).isoformat(), day)
+            self.assertTrue(url.startswith("https://"))
+        app = Ledger(self.root)
+        day = "2026-11-11"
+        before = app.rate_book.lookup("gemini-4-hydrogen", day).copy()
+        rows = {p["model"]:p for p in app.data(day, 7)["prices"]}
+        self.assertTrue(all(p["releasedOn"] and p["releaseUrl"] for p in rows.values()))
+        self.assertEqual(rows["gemini-4-hydrogen"]["releasedOn"], "2026-11-12")
+        self.assertEqual(rows["claude-haiku-4-5-20251001"]["releasedOn"], "2025-10-15")
+        self.assertEqual(rows[ASTRA]["releasedOn"], "2026-12-11")
+        self.assertEqual(rows["gemini-4-hydrogen"]["evidenceState"], "unavailable")
+        self.assertEqual(before, app.rate_book.lookup("gemini-4-hydrogen", day))
 
     def test_upgrade_invalidates_apparent_success_for_old_catalog(self):
         old = [r for r in self.seeds if r["model"] != ASTRA]

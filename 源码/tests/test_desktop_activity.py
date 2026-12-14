@@ -81,6 +81,28 @@ class DesktopActivityTests(unittest.TestCase):
         self.assertNotIn(PRIVATE, json.dumps(result))
         self.assertNotIn("not-shown", json.dumps(result))
 
+    def test_minimized_tray_has_global_totals_but_strip_stays_per_tool(self):
+        self.event("2026-01-02T01:00:00Z", 37, .25)
+        self.event("2026-01-02T02:00:00Z", 43, None, source="Antigravity")
+        self.event("2025-10-03T02:00:00Z", 501, 8)
+        result = activity(self.ledger, "Codex", today=DAY, include_totals=True)
+        self.assertEqual(result.pop("todayTotals"),dict(tokens=80,pricedTokens=37,cost=.25))
+        self.assertEqual(result, activity(self.ledger, "Codex", today=DAY))
+        self.assertEqual(result["today"]["tokens"],37)
+
+    def test_peer_is_a_separate_daily_total_without_history_or_private_fields(self):
+        self.event("2026-01-02T01:00:00Z", 37, .25)
+        self.event("2026-01-02T02:00:00Z", 43, None, source="Antigravity")
+        self.event("2026-01-02T03:00:00Z", 50, .75, source="Antigravity", model=PRIVATE)
+        self.event("2026-01-01T04:00:00Z", 501, 8, source="Antigravity")
+        result = activity(self.ledger, "Codex", peer="Antigravity", today=DAY, include_totals=True)
+        self.assertEqual(result["peerToday"], dict(tokens=93,pricedTokens=50,cost=.75))
+        self.assertEqual(result["todayTotals"], dict(tokens=130,pricedTokens=87,cost=1))
+        self.assertEqual(result["week"][-1], 37)
+        self.assertNotIn(PRIVATE,json.dumps(result))
+        empty = activity(self.ledger, "Codex", peer="Claude Code", today=DAY)
+        self.assertEqual(empty["peerToday"], dict(tokens=0,pricedTokens=0,cost=0))
+
     def test_numeric_timestamp_and_midnight(self):
         latest = dt.datetime(2026,1,2,23,59,59,tzinfo=ZONE).timestamp()
         self.event(latest, 10, session="one")
@@ -128,5 +150,7 @@ class DesktopActivityTests(unittest.TestCase):
         self.assertEqual(result["recent"],[dict(model="alpha",time="12:09",tokens=42)])
         self.assertNotIn(PRIVATE,json.dumps(result))
         self.assertEqual(request("source=Codex","not-the-app.invalid")[0],403)
+        self.assertEqual(request("source=Codex&peer=Claude%20Code")[1]["peerToday"]["tokens"],42)
+        self.assertEqual(request("source=Codex&peer="+"x"*65)[0],400)
         for source in ("","%20%20","a"*65):
             self.assertEqual(request("source="+source)[0],400)

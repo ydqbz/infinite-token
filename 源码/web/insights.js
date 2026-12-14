@@ -168,8 +168,19 @@ const StudioInsights = (() => {
     const clean=x=>String(x||"").replace(/[\u0000-\u001f\u007f]/g,"").slice(0,40);
     const sourceName=clean(chosen?.name||(selection==="auto"?"Codex":selection));
     const rows=(chosen||tools.find(p=>p.name===sourceName))?.rows.filter(r=>r.unit==="%"&&r.observedAt<=now+5)||[];
-    const live=lowestFirst(rows.filter(valid));
-    const windows=[...live,...rows.filter(r=>!valid(r))].slice(0,2).map(row=>{
+    let poolRows=rows;
+    if(sourceName==="Antigravity"){
+      const boostApi=typeof InfiniteBoost!=="undefined"?InfiniteBoost:window.InfiniteBoost;
+      const agModels=(boostApi?.desktopModels?.()||[]).filter(m=>m.source==="Antigravity");
+      if(agModels.length){
+        const group=agModels.every(m=>/^gemini/i.test(m.model))?"Gemini"
+          :agModels.every(m=>/^(?:claude|gpt)/i.test(m.model))?"Claude与GPT":"";
+        const scoped=group?rows.filter(r=>r.sharedGroup===group):[];
+        if(scoped.some(valid))poolRows=scoped;
+      }
+    }
+    const live=lowestFirst(poolRows.filter(valid));
+    const windows=[...live,...poolRows.filter(r=>!valid(r))].slice(0,2).map(row=>{
       const active=valid(row);
       const reading=active&&boostOn()?QuotaPace.percent(row,now):null;
       const estimated=reading&&reading.basis!=="snapshot";
@@ -355,7 +366,7 @@ const StudioInsights = (() => {
     try{
       const {rows}=await agImageRequest("/api/quotas/image/preview",body);
       if(!body||!dialog.open)return;
-      if(!Number.isFinite(observedAt)||!Array.isArray(rows)||rows.length!==2||
+      if(!Number.isFinite(observedAt)||!Array.isArray(rows)||rows.length<2||rows.length>4||rows.length%2!==0||
          !rows.every(r=>r?.provider==="Antigravity"&&r.origin==="ag-image"&&r.unit==="%"&&
            Number.isFinite(r.remaining)&&r.remaining>=0&&r.remaining<=100)){
         throw new Error("未能识别完整的模型组额度，请重新截取“查看用量”面板。");
@@ -450,7 +461,7 @@ const StudioInsights = (() => {
   window.addEventListener("boost-sample",e=>{
     if(!boostOn())previousPercents.clear();
     QuotaPace.observe(e.detail,boostOn());
-    if(document.querySelector("[data-si-mini],[data-si-grid]"))paintQuota();
+    if(!document.hidden&&document.querySelector("[data-si-mini],[data-si-grid]"))paintQuota();
   });
   function scheduleQuotaExpiry(){
     clearTimeout(quotaExpiry);

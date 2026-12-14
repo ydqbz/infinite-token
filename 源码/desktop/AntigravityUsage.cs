@@ -28,16 +28,22 @@ internal static class AntigravityUsage
     // displayed. Restrict reads to the foreground usage menu's actual bounds.
     static readonly Condition nonPassword = new PropertyCondition(AutomationElement.IsPasswordProperty, false);
     static readonly Condition menu = new AndCondition(nonPassword,
-        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Menu),
-        Named("查看用量", "View usage", "Usage", "Check usage"));
-    static readonly Condition group = new AndCondition(nonPassword, Named("Gemini 模型", "Gemini模型", "Gemini models"));
+        new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Menu),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Pane),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)),
+        Named("查看用量", "View usage", "View Usage", "Usage", "Check usage", "使用量"));
+    static readonly Condition group = new AndCondition(nonPassword, Named("Gemini 模型", "Gemini模型", "Gemini models", "Gemini Models",
+        "Claude 和 GPT 模型", "Claude与GPT", "Claude 与 GPT 模型", "Claude and GPT models"));
     static readonly Condition title = new AndCondition(nonPassword, Named("使用量", "Usage"));
-    static readonly Condition weekly = new AndCondition(nonPassword, Named("每周限额", "每周上限", "Weekly limit"));
+    static readonly Condition weekly = new AndCondition(nonPassword, Named("每周限额", "每周上限", "每周限制", "周限额", "每週上限",
+        "Weekly limit", "Weekly Limit", "Weekly Limit Remaining"));
     static readonly Condition hourly = new AndCondition(nonPassword, Named("5 小时限额", "5小时限额", "5 小时上限",
-        "5小时上限", "5-hour limit", "5 hour limit"));
+        "5小时上限", "5 小时限制", "5小时限制", "五小时限制", "五小时限额", "5 小時上限", "5 小時限額",
+        "5-hour limit", "5 hour limit", "Five Hour Limit", "Five Hour Limit Remaining"));
     static readonly Condition text = new AndCondition(nonPassword,
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
-    static readonly Regex field = new Regex(@"^(?:[0-9.%％\s]|每周|限额|上限|天|小时|分钟?|后重置|剩余|weekly|limit|remaining|left|resets in|days?|hours?|minutes?|hrs?|mins?|d|h|m|-)+$",
+    static readonly Regex field = new Regex(@"^(?:[0-9.<%％\s]|Gemini|Claude|GPT|模型|models?|和|与|and|每周|每週|周限|限额|限額|上限|限制|天|小时|小時|五小时|分钟?|分鐘?|不到|后|重置|重設|剩余|remaining|left|resets?\s*in|days?|hours?|minutes?|hrs?|mins?|five|hour|limit|weekly|d|h|m|-)+$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(30));
 
     static string Panel(IntPtr window)
@@ -48,23 +54,31 @@ internal static class AntigravityUsage
         if (node == null || bounds.IsEmpty) return null;
         var r = node.Current.BoundingRectangle;
         if (r.IsEmpty || r.Width < 100 || r.Height < 50 || r.Width > 1500 || r.Height > 1050 ||
+            (r.Width >= bounds.Width * 0.9 && r.Height >= bounds.Height * 0.9) ||
             !bounds.Contains(r.X + r.Width / 2, r.Y + r.Height / 2)) return null;
         if (node.FindFirst(TreeScope.Descendants, group) == null ||
             node.FindFirst(TreeScope.Descendants, title) == null ||
             node.FindFirst(TreeScope.Descendants, weekly) == null ||
             node.FindFirst(TreeScope.Descendants, hourly) == null) return null;
         var labels = node.FindAll(TreeScope.Descendants, text);
-        if (labels.Count > 40) return null;
-        var result = new StringBuilder("Gemini models");
+        if (labels.Count > 120) return null;
+        var result = new StringBuilder();
+        bool hasGroup = false;
         foreach (AutomationElement item in labels)
         {
             var cell = item.Current.BoundingRectangle;
             if (cell.IsEmpty || cell.Width <= 0 || cell.Height <= 0 ||
                 !r.Contains(cell.X + cell.Width / 2, cell.Y + cell.Height / 2)) continue;
             string value = item.Current.Name.Trim();
-            if (value.Length <= 48 && field.IsMatch(value)) result.Append(' ').Append(value);
+            if (value.Length <= 48 && field.IsMatch(value))
+            {
+                if (Regex.IsMatch(value, @"^(?:Gemini|Claude).*(?:模型|models?)$", RegexOptions.IgnoreCase)) hasGroup = true;
+                if (result.Length > 0) result.Append(' ');
+                result.Append(value);
+            }
         }
-        return result.ToString();
+        if (result.Length == 0) return null;
+        return hasGroup ? result.ToString() : "Gemini models " + result.ToString();
     }
 
     [MTAThread]

@@ -3,6 +3,7 @@ import unittest
 from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import pricing
 
@@ -186,7 +187,8 @@ class PriceTests(unittest.TestCase):
         with patch.object(pricing, "_fetch", side_effect=fetch), patch.dict(pricing.PARSERS, {"Anthropic":base, "Google":base}):
             result = pricing.refresh(self.directory)
         self.assertEqual(result["state"], "partial")
-        self.assertIn(f"11/{len(self.catalog)}", result["message"])
+        expected = sum(r["company"] in ("Anthropic", "Google") for r in self.catalog)
+        self.assertIn(f"{expected}/{len(self.catalog)}", result["message"])
 
     def test_dated_campaign_rates_and_unknown_intervals(self):
         book = pricing.RateBook(self.directory,self.catalog)
@@ -283,6 +285,26 @@ class PriceTests(unittest.TestCase):
             updates, note = pricing._refresh_company("OpenAI", [row], pricing.SNAPSHOT)
         self.assertEqual(updates, {})
         self.assertIn("未确认", note)
+
+    def test_seeded_google_antigravity_models_and_transient_fetch_retry(self):
+        hydrogen = next(r for r in self.catalog if r["model"] == "gemini-4-hydrogen")
+        self.assertEqual((hydrogen["input"], hydrogen["cached"], hydrogen["output"]), (1.5, .075, 7.5))
+        self.assertEqual({r["model"] for r in self.catalog if r["model"].startswith("gemini-4-")},
+                         {"gemini-4-hydrogen", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon"})
+        class Ok:
+            def __init__(self, body):
+                self.body = body
+            def geturl(self):
+                return pricing.URLS["Google"] + ".md"
+            def read(self, n):
+                return self.body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        err = HTTPError(pricing.URLS["Google"] + ".md", 502, "bad gateway", {}, None)
+        with patch("pricing.time.sleep"), patch("pricing.urlopen", side_effect=[err, Ok(b"# markdown")]):
+            self.assertEqual(pricing._fetch(pricing.URLS["Google"]), "# markdown")
 
 
 if __name__ == "__main__":

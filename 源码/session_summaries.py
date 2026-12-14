@@ -1,7 +1,7 @@
 """Local, extractive conversation summaries. Only brief labels leave the reader."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 import re
@@ -12,6 +12,7 @@ from adapters import _stream
 
 MAX_LINE = 192 * 1024
 MESSAGE = re.compile(rb'"(?:type|role)"\s*:\s*"(?:session_meta|user_message|agent_message|message|task_complete)"')
+AG_SKIP = re.compile(rb'"type"\s*:\s*"(?:PLANNER_RESPONSE|GENERIC|SYSTEM_MESSAGE|CHECKPOINT)"')
 ACK = re.compile(r"(?:(?:你好|好的?|可以(?:了)?|嗯+|行|对|是的?|收到|明白(?:了)?|谢谢|确认|继续(?:吧|执行)?|开始(?:吧|执行)?|没问题|麻烦了|ok(?:ay)?|y(?:es)?|thanks?|continue|go ahead|please proceed)[\s，。！？!?,.👍👌]*)+$", re.I)
 WRAPPER = re.compile(r"<(?:environment_context|INSTRUCTIONS|subagent_notification|system-reminder|local-command-caveat|command-name|user_action|turn_aborted|skill|send_user_message_question_reply|oai-mem-citation|image|task-notification|teammate-message|attachment)\b", re.I)
 SECRET = re.compile(r"(?:api[_ -]?key|authorization|cookie|密码|口令|密钥|验证码|微信(?:号)?|QQ(?:号)?|手机号|身份证|access[_ -]?token|secret|password|bearer)\s*(?:[:：=]|是|为|\s)\s*\S+|(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[a-zA-Z0-9_-]{6,}|[\w.+-]+@[\w.-]+\.[\w-]+|(?<![A-Za-z0-9])\d{8,}[xX]?(?![A-Za-z0-9])|[a-zA-Z0-9_+/=.-]{40,}", re.I)
@@ -211,10 +212,13 @@ def _codex_prefix(data):
     return None
 
 
-def _records(path,codex=False):
-    with _stream(path) as stream:
+def _records(path,codex=False,*,antigravity=False,opened=None):
+    with (_stream(path) if opened is None else nullcontext(opened)) as stream:
         while head:=stream.readline(1024):
-            wanted=not codex or MESSAGE.search(head)
+            if antigravity:
+                wanted=not AG_SKIP.search(head) or b'"USER_INPUT"' in head
+            else:
+                wanted=not codex or MESSAGE.search(head)
             if not head.endswith(b"\n") and len(head)==1024:
                 if wanted:
                     head+=stream.readline(MAX_LINE-len(head))
@@ -240,7 +244,26 @@ def _records(path,codex=False):
                     yield obj
 
 
-def _codex(path):
+def _codex(path,cursor=None):
+    with _stream(path) as stream:
+        if cursor:
+            cursor.begin(stream)
+        result = _codex_topics(path, _records(path,codex=True,opened=stream), cursor)
+        if cursor:
+            # A valid last JSON object may still be extended, or an incomplete
+            # one may be finished later. Never checkpoint an unterminated tail.
+            end = stream.tell()
+            if end:
+                stream.seek(end - 1)
+                if stream.read(1) != b"\n":
+                    cursor.identity = None
+                    cursor.context = None
+                    return result
+            cursor.finish(stream,path)
+        return result
+
+
+def _codex_topics(path,records,cursor):
     session=path.name.split(".jsonl")[0]
     topics=Topics()
     initialized=False
@@ -248,7 +271,9 @@ def _codex(path):
     start=0
     fork_stamp=""
     replay=False
-    for r in _records(path,codex=True):
+    if cursor and cursor.context:
+        session,topics,initialized,parent,start,fork_stamp,replay=cursor.context
+    for r in records:
         p=r.get("payload")
         if not isinstance(p,dict):
             continue
@@ -294,6 +319,9 @@ def _codex(path):
             if assignment:
                 topics.delegated=True
                 topics.user(assignment[1])
+    if cursor:
+        # Only the sanitized topic candidates and fork state survive this pass.
+        cursor.context=(session,topics,initialized,parent,start,fork_stamp,replay)
     return {session:topics}
 
 
@@ -353,14 +381,15 @@ def _chats(source,path):
     return found
 
 
-def read_summaries(source,path):
+def read_summaries(source,path,*,cursor=None):
     """Return session ID -> (short label, 'summary'|'title') for one local input."""
     path=Path(path)
     if not path.is_file():
         return {}
     if source in ("Antigravity","Cursor"):
         from session_summary_extras import read_extras
-        return read_extras(source,path,Topics,_title,_records)
+        reader=(lambda p: _records(p,antigravity=True)) if source=="Antigravity" else _records
+        return read_extras(source,path,Topics,_title,reader)
     if source=="Codex" and path.name=="session_index.jsonl":
         titles={}
         for r in _records(path):
@@ -379,7 +408,7 @@ def read_summaries(source,path):
                 rows=db.execute("SELECT session_id,title FROM chat_session")
             return {sid:(label,"title") for sid,title in rows if isinstance(sid,str) and (label:=_title(title))}
     if source=="Codex" and path.name.endswith((".jsonl",".jsonl.zst")):
-        chats=_codex(path)
+        chats=_codex(path,cursor)
     elif source in ("Claude Code","DeepSeek Harness","Gemini CLI") and path.name.endswith((".json",".jsonl",".jsonl.zst",".jsonl.zstd")):
         chats=_chats(source,path)
     else:

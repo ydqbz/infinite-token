@@ -18,6 +18,14 @@ function modelFamily(p) {
  return "其他系列";
 }
 
+// API rows are ranked by daily usage. Keep same-day launches and undated
+// models in consistent ID order even as the usage totals change.
+function byModelRelease(a,b) {
+ const left=a.releasedOn||"",right=b.releasedOn||"";
+ if(left!==right)return left>right?-1:1;
+ return a.model===b.model?0:a.model<b.model?-1:1;
+}
+
 function hasPriceGap(p){
  return p.usedTokens>0 && (p.pricedTokens??(p.applicable?p.usedTokens:0))<p.usedTokens;
 }
@@ -67,22 +75,23 @@ function priceDetail(p,day,added) {
  };
  const meta=[];
  if(p.usedTokens>0)meta.push(["当日用量",fmt(p.usedTokens)+"Token"]);
- if(p.releasedOn)meta.push(["公开发布日期",p.releasedOn]);
+ meta.push(["公开发布日期",p.releasedOn||"待核实"]);
  if(p.evidenceState==="reference"&&p.lastObservedOn)meta.push(["此前最近记录",p.lastObservedOn]);
  if(p.applicable&&p.checked)meta.push(["核价日期",p.checked]);
  if(p.applicable&&p.effectiveFrom)meta.push(["费率适用期",p.effectiveFrom+(p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?" 至 "+p.effectiveTo:"")]);
  const proof=link(p.evidenceUrl||p.url,p.evidenceState==="unpriced"?"官方价格页":"价格依据");
  const terms=p.termsUrl&&p.termsUrl!==(p.evidenceUrl||p.url)?link(p.termsUrl,"计价条款"):"";
+ const launch=p.releaseUrl&&p.releaseUrl!==(p.evidenceUrl||p.url)?link(p.releaseUrl,"发布记录"):"";
  return `<article class="panel panel-inner price-detail">
   <div class="price-identity">${vendorLogo(p.company)}<div><p class="subtext">${esc(p.company)} · ${esc(modelFamily(p))}</p><h2>${esc(p.model)}</h2></div></div>
   <p class="price-day-state"><time>${esc(day)}</time><strong>${esc(stateLabel)}</strong>${added?'<span class="price-added">本次新增</span>':""}</p>
   ${priceGap(p,day)}${p.applicable?priceTiers(p):`<p class="price-unavailable">${esc(notes[p.evidenceState]||notes.unavailable)}</p>`}
   ${meta.length?`<dl>${meta.map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`:""}
-  ${changeSummary(p.latestChange)}${proof||terms?`<p class="footnote">${proof} ${terms}</p>`:""}</article>`;
+  ${changeSummary(p.latestChange)}${proof||terms||launch?`<p class="footnote">${proof} ${terms} ${launch}</p>`:""}</article>`;
 }
 
 const manualPriceRefresh={pending:false,status:null,error:"",requested:false};
-function refreshNotice(status,pending=[],added=list(status.addedModels)) {
+function refreshNotice(status,pending=[],added=list(status.addedModels),localCount=0) {
  const manual=manualPriceRefresh;
  const checked=manual.requested||status.refreshing||status.attempted||added.length;
  if(!checked&&!pending.length)return "";
@@ -103,7 +112,8 @@ function refreshNotice(status,pending=[],added=list(status.addedModels)) {
    const missing=`当日有${pending.length}个模型仍有用量未计价`;
    title=checked?title+"，"+missing:missing;
   }
-  body=[status.attempted?"核查于"+status.attempted.slice(0,10):"",counts,added.length?"本次新增 "+names(added):"",changes,
+  const local=localCount?`另有${localCount}个仅在本机识别，未计入官方目录`:"";
+  body=[status.attempted?"核查于"+status.attempted.slice(0,10):"",counts,local,added.length?"本次新增 "+names(added):"",changes,
    pending.length?"当日待核实 "+names(pending.map(p=>p.model)):"",failed.length?"待重试 "+failed.join("、"):""].filter(Boolean).join(" · ");
  }
  const busy=manual.pending||status.refreshing;
@@ -151,10 +161,11 @@ function prices(d) {
  const busy=manual.pending||status.refreshing;
  const retry=manual.error||list(status.failedSources).length||status.state==="failed";
  const added=new Set(list(status.addedModels??d.priceStatus?.addedModels));
- // Retain the original catalog order within equal usage and discovery ranks.
- const rows=list(d.prices).slice().sort((a,b)=>(b.usedTokens||0)-(a.usedTokens||0)||added.has(b.model)-added.has(a.model));
+ const rows=list(d.prices).slice().sort(byModelRelease);
  const used=rows.filter(p=>p.usedTokens>0), pending=used.filter(hasPriceGap);
+ const local=rows.filter(p=>p.evidenceState==="unpriced");
  const scopes=[["","全部模型",rows],["used","当日使用",used],["pending","当日待核实",pending],["added","本次新增",rows.filter(p=>added.has(p.model))]];
+ if(local.length)scopes.push(["local","仅本机识别",local]);
  const scope=scopes.find(([id,,items])=>id===panels.priceScope&&items.length)||scopes[0];
  panels.priceScope=scope[0];
  const companies=scope[2].map(r=>r.company);
@@ -164,24 +175,26 @@ function prices(d) {
  if(!families.includes(panels.family))panels.family="";
  const query=panels.search.trim().toLowerCase();
  const filtered=companyRows.filter(r=>(!panels.family||modelFamily(r)===panels.family)&&r.model.toLowerCase().includes(query));
- const page=listPage("price-catalog",JSON.stringify([d.date,panels.priceScope,panels.vendor,panels.family,query]),filtered,"模型目录");
+ const selected=filtered.findIndex(p=>p.model===panels.priceModel);
+ const page=listPage("price-catalog",JSON.stringify([d.date,panels.priceScope,panels.vendor,panels.family,query]),filtered,"模型目录",selected);
  const active=page.rows.find(p=>p.model===panels.priceModel)||page.rows[0];
- if(active)panels.priceModel=active.model;
+ panels.priceModel=active?.model||"";
  const scopeOptions=scopes.map(([id,label,items])=>`<option value="${id}" ${id===panels.priceScope?"selected":""} ${items.length?"":"disabled"}>${label}（${items.length}）</option>`).join("");
  const toolbar=`<div class="price-tools"><select id="price-scope" aria-label="模型范围">${scopeOptions}</select>
   <select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部厂商")}</select>
   <select id="price-family" aria-label="模型系列">${options(families,panels.family,"全部系列")}</select>
   <input type="search" id="price-search" placeholder="搜索模型" aria-label="搜索模型" value="${esc(panels.search)}">
   ${btn(busy?"正在核价…":retry?"重新刷新价格":"刷新官方价格",`data-action="refresh-prices" ${busy?"disabled":""}`,"tiny")}</div>`;
- const top=toolbar+refreshNotice(status,pending,[...added]);
+ const top=toolbar+refreshNotice(status,pending,[...added],local.length);
  if(!active)return `<div class="stack pricing-page">${top}<div class="panel empty">没有匹配的模型。</div></div>`;
  const rowState=dayPriceStatus;
  const buttons=page.rows.map(p=>`<button type="button" data-price="${esc(p.model)}" class="price-row" aria-pressed="${p===active}">${vendorLogo(p.company)}
   <span class="price-row-name"><b>${esc(p.model)}</b><small>${esc(p.company)} · ${p.usedTokens>0?"当日"+shortValue(p.usedTokens)+"Token":esc(modelFamily(p))}</small></span>
-  <span class="price-row-status">${added.has(p.model)?'<span class="price-added">新增</span>':""}${rowState(p)}</span></button>`).join("");
- const choices=page.rows.map(p=>`<option value="${esc(p.model)}" ${p===active?"selected":""}>${esc(p.model)} · ${added.has(p.model)?"新增 · ":""}${rowState(p)}</option>`).join("");
+  <span class="price-row-status"><span>${added.has(p.model)?'<span class="price-added">新增</span> ':""}${rowState(p)}</span>
+   <small>${p.releasedOn?`<time aria-label="发布于${esc(p.releasedOn)}">${esc(p.releasedOn)}</time>`:"日期待核实"}</small></span></button>`).join("");
+ const choices=page.rows.map(p=>`<option value="${esc(p.model)}" ${p===active?"selected":""}>${esc(p.model)} · ${esc(p.releasedOn||"日期待核实")} · ${added.has(p.model)?"新增 · ":""}${rowState(p)}</option>`).join("");
  return `<div class="stack pricing-page">${top}<div class="price-layout"><section class="panel price-list" aria-label="模型目录">
-   <div class="price-list-head"><h2>模型目录</h2><span>${filtered.length}个模型</span></div>
+   <div class="price-list-head"><h2>模型目录</h2><span>${filtered.length}个 · 发布日期从新到旧</span></div>
    <div class="price-options">${buttons}</div>
    <label class="price-picker" for="price-model">${vendorLogo(active.company)}<select id="price-model" aria-label="选择本页模型">${choices}</select></label>
    ${page.footer}</section>

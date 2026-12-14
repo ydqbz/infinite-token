@@ -28,7 +28,7 @@ from updates import UpdateManager
 from install_update import cleanup_finished, start_install
 from desktop_host import DesktopHost
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -94,7 +94,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/quotas":
                 return self.result(self.server.insights.quotas(force=query.get("refresh") == ["1"]))
             if path == "/api/desktop-activity":
-                return self.result(desktop_activity.activity(self.server.ledger, query.get("source",[""])[0]))
+                return self.result(desktop_activity.activity(self.server.ledger, query.get("source",[""])[0],
+                                                            peer=query.get("peer",[None])[0],
+                                                            include_totals=query.get("totals")==["1"]))
             if path == "/api/habits":
                 day = dt.date.fromisoformat(query.get("date", [dt.datetime.now(ZONE).date().isoformat()])[0])
                 return self.result(self.server.insights.habits(day.isoformat(), int(query.get("days", ["7"])[0]),
@@ -173,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                         now = time.time()
                         rows = antigravity_quota.parse_panel(text, stamp, "ag-image")
                         if not rows:
-                            raise ValueError("请截取包含Gemini模型、每周和5小时剩余百分比的完整用量面板。")
+                            raise ValueError("请截取包含模型组、每周和5小时剩余百分比的完整用量面板。")
                         if stamp > now or not antigravity_quota.active_panel(rows, now):
                             raise ValueError("截图已过期或时间不正确，请重新截图。")
                         return self.result({"rows":antigravity_quota.active_panel(rows, now)})
@@ -197,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.last_visit = time.monotonic()
             return self.result({"ok":True})
         if path == "/api/scan":
-            return self.result(self.server.ledger.request_scan(),202)
+            return self.result(self.server.ledger.request_scan(incremental=self.headers.get("X-Infinite-Incremental")=="1"),202)
         if path == "/api/models/refresh":
             # Scan and fetch independently. The catalog swap and file imports
             # serialize on the ledger's worker lock to preserve billing order.
@@ -250,7 +252,10 @@ def install_release(server,archive,version,digest,restart_args):
     threading.Timer(1.2,server.shutdown).start()
 
 
-def needs_refresh(ledger):
+_RETRY_BACKOFF = (120, 300, 900, 1800, 3600)
+
+
+def needs_refresh(ledger, failures=0):
     status = ledger.price_status()
     stamp = status.get("attempted")
     if stamp:
@@ -259,7 +264,11 @@ def needs_refresh(ledger):
             if previous.tzinfo is None:
                 previous = previous.replace(tzinfo=ZONE)
             moment = dt.datetime.now(ZONE)
-            retry_after = dt.timedelta(hours=1 if status.get("state") in ("failed","partial") else 24)
+            if status.get("state") in ("failed","partial"):
+                seconds = _RETRY_BACKOFF[min(max(0, failures), len(_RETRY_BACKOFF) - 1)]
+                retry_after = dt.timedelta(seconds=seconds)
+            else:
+                retry_after = dt.timedelta(hours=24)
             return moment.date() != previous.astimezone(ZONE).date() or moment - previous >= retry_after
         except ValueError:
             pass
@@ -269,6 +278,8 @@ def needs_refresh(ledger):
 def maintain(server,standalone,auto_prices):
     last_scan = last_price = time.monotonic()
     last_discovery = last_live = float("-inf")
+    failures = 0
+    retry_day = dt.datetime.now(ZONE).date()
     while not server.stopping.wait(1 if standalone else 5):
         moment = time.monotonic()
         if server.preparing_install.is_set():
@@ -281,17 +292,29 @@ def maintain(server,standalone,auto_prices):
             server.shutdown()
             return
         if moment-last_scan >= server.preferences.scan_seconds():
-            server.ledger.request_scan()
+            server.ledger.request_scan(incremental=True)
             last_scan = moment
         if moment - last_live >= 3 and server.ledger.flush_live():
             last_live = moment
-        discover = (auto_prices and server.ledger.new_model_check.is_set()
-                    and not server.ledger.price_busy and moment-last_discovery >= 30)
-        if auto_prices and (discover or moment-last_price >= 300):
-            if discover or needs_refresh(server.ledger):
-                server.ledger.refresh_prices()
-                last_discovery = moment
-            last_price = moment
+        if auto_prices:
+            today = dt.datetime.now(ZONE).date()
+            if today != retry_day:
+                retry_day = today
+                failures = 0
+            status = server.ledger.price_status()
+            state = status.get("state") if isinstance(status, dict) else None
+            if state == "ok":
+                failures = 0
+            discover = (server.ledger.new_model_check.is_set()
+                        and not server.ledger.price_busy and moment-last_discovery >= 30)
+            check_interval = 60 if state in ("failed","partial") else 300
+            if discover or moment-last_price >= check_interval:
+                if discover or (not server.ledger.price_busy and needs_refresh(server.ledger, failures)):
+                    server.ledger.refresh_prices()
+                    last_discovery = moment
+                    if not discover and state in ("failed","partial"):
+                        failures += 1
+                last_price = moment
 
 
 def previous_instance(path):
@@ -390,7 +413,7 @@ def main():
         descriptor.write_text(json.dumps(dict(port=server.server_port,instance=server.instance)),encoding="utf8")
         if args.port_file:
             args.port_file.write_text(server.url,encoding="utf8")
-        server.ledger.request_scan()
+        server.ledger.request_scan(incremental=True)
         if not args.no_update_check:
             server.updates.check()
         if not args.no_price_refresh and needs_refresh(server.ledger):

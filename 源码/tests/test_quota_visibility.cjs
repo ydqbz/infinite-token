@@ -111,3 +111,18 @@ test("OCR preview requires confirmation, never displays incidental text, and sub
   assert.equal(dialog.open,false);
   assert.equal(api.desktopQuota("Antigravity").windows.length,2);
 });
+
+test("multi-pool Antigravity snapshots follow the active model family and allow four-window screenshot import",async()=>{
+  const claude={...ag,window:"Claude与GPT · 5小时额度",sharedGroup:"Claude与GPT",remaining:25};
+  const claudeWeekly={...ag,window:"Claude与GPT · 7天额度",sharedGroup:"Claude与GPT",remaining:80};
+  const active=[{source:"Antigravity",model:"gemini-4-hydrogen",second:now}];
+  const api=await load([claude,claudeWeekly,ag,{...ag,window:"Gemini · 7天额度",remaining:95}],{},{
+    window:{addEventListener(){},InfiniteBoost:{active:true,desktopModels:()=>active}}
+  });
+  const chosen=api.desktopQuota("Antigravity");
+  assert.equal(chosen.windows.length,2);
+  assert.equal(chosen.windows[0].sharedGroup,"Gemini");
+  active[0]={source:"Antigravity",model:"claude-sonnet-4-6",second:now};
+  assert.equal(api.desktopQuota("Antigravity").windows[0].sharedGroup,"Claude与GPT");
+  assert.equal(api.desktopQuota("Antigravity").quota,"25.00%");
+});

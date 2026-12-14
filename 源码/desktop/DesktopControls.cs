@@ -18,15 +18,20 @@ internal sealed partial class LedgerWindow
     {
         public bool closeToTray = true, floating = false, hotkeys = false;
         public bool pinned = true, compact = true, snap = true;
+        public bool signals = true, signalMotion = true, signalSound = false;
         public bool locked = false;
         public int opacity = 96, scale = 100;
         public string tool = "auto", peer = "auto", first = "quota", last = "smart", face = "auto";
+        public string dualLeft = "quota", dualRight = "quota";
+        public string singleRate = "both", dualRate = "both";
         public string preset;
         public int? x = null, y = null;
     }
 
     private static readonly string[] Tools = { "auto","Codex","Claude Code","Antigravity","TRAE CN" };
     private static readonly string[] Metrics = { "quota","second","reset","tokens","cost","rate" };
+    private static readonly string[] ToolMetrics = { "quota","second","reset","tokens","cost" };
+    private static readonly string[] RateModes = { "both","curve","number" };
     private static readonly string[] Faces = { "light","dark","auto" };
 
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8192, RecursionLimit = 5 };
@@ -71,6 +76,10 @@ internal sealed partial class LedgerWindow
                     if (Array.IndexOf(Tools, data.tool) < 0) data.tool = "auto";
                     if (Array.IndexOf(Metrics, data.first) < 0) data.first = "quota";
                     if (Array.IndexOf(Metrics, data.last) < 0 || data.first == data.last) data.last = "smart";
+                    if (Array.IndexOf(ToolMetrics, data.dualLeft) < 0) data.dualLeft = "quota";
+                    if (Array.IndexOf(ToolMetrics, data.dualRight) < 0) data.dualRight = "quota";
+                    if (Array.IndexOf(RateModes, data.singleRate) < 0) data.singleRate = "both";
+                    if (Array.IndexOf(RateModes, data.dualRate) < 0) data.dualRate = "both";
                     if (Array.IndexOf(Faces, data.face) < 0) data.face = "auto";
                     if (data.peer != "none" && (Array.IndexOf(Tools,data.peer)<0 || data.peer == data.tool))
                         data.peer = "auto";
@@ -263,7 +272,12 @@ internal sealed partial class LedgerWindow
 
     private void ConfigureMeter()
     {
-        meter.Configure(options.pinned, options.opacity, options.compact, reducedMotion, options.snap, options.locked, options.scale, options.first, options.last);
+        meter.signals = options.signals;
+        meter.signalMotion = options.signalMotion;
+        meter.signalSound = options.signalSound;
+        meter.Configure(options.pinned, options.opacity, options.compact, reducedMotion, options.snap,
+            options.locked, options.scale, options.first, options.last, options.singleRate,
+            options.dualLeft, options.dualRight, options.dualRate);
     }
 
     private void SyncMeter()
@@ -434,6 +448,14 @@ internal sealed partial class LedgerWindow
         else if (fields[0] == "last" && fields[1] != options.first &&
                  (fields[1] == "smart" || Array.IndexOf(Metrics, fields[1]) >= 0))
             options.last = fields[1];
+        else if (fields[0] == "dualLeft" && Array.IndexOf(ToolMetrics, fields[1]) >= 0)
+            options.dualLeft = fields[1];
+        else if (fields[0] == "dualRight" && Array.IndexOf(ToolMetrics, fields[1]) >= 0)
+            options.dualRight = fields[1];
+        else if (fields[0] == "singleRate" && Array.IndexOf(RateModes, fields[1]) >= 0)
+            options.singleRate = fields[1];
+        else if (fields[0] == "dualRate" && Array.IndexOf(RateModes, fields[1]) >= 0)
+            options.dualRate = fields[1];
         else if (fields[0] == "scale")
         {
             int value;
@@ -456,6 +478,9 @@ internal sealed partial class LedgerWindow
                 case "pinned": options.pinned = on; break;
                 case "compact": options.compact = on; break;
                 case "snap": options.snap = on; break;
+                case "signals": options.signals = on; break;
+                case "signalMotion": options.signalMotion = on; break;
+                case "signalSound": options.signalSound = on; break;
                 case "closeToTray": options.closeToTray = on; break;
                 case "hotkeys": options.hotkeys = on; ConfigureKeys(); break;
                 case "startup": ChangeStartup(on); SendState(true); return;

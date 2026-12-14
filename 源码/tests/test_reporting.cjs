@@ -41,3 +41,38 @@ test("count actual projects and preserve categories",()=>{
   assert.equal(flowCount(rows,true),"3个模型");
   assert.equal(flowCount([],false),"0个项目");
 });
+
+test("price catalog sorts all pages by release, keeps selection and explains local IDs",()=>{
+  const panels={priceModel:"",priceScope:"",search:""};
+  const context=vm.createContext({panels,document:{addEventListener(){}},URL,estimatePanel:()=>""});
+  const app=fs.readFileSync(path.join(__dirname,"../web/app.js"),"utf8");
+  vm.runInContext(app.slice(0,app.indexOf("function expense("))+
+    app.slice(app.indexOf("function options("),app.indexOf("function modelRefresh("))+
+    app.slice(app.indexOf("function unitRate("),app.indexOf("function focusKey(")),context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../web/price-catalog.js"),"utf8"),context);
+  const rows=Array.from({length:11},(_,i)=>({company:"OpenAI",model:"gpt-"+(11-i),
+    releasedOn:"2026-03-"+String(11-i).padStart(2,"0"),usedTokens:i*10,applicable:true}));
+  rows.unshift({model:"local",company:"未知",evidenceState:"unpriced",usedTokens:1e7,checked:"2027-01-01"});
+  rows.push({...rows[1],model:"gpt-11-a",usedTokens:1e6});
+  const data={date:"2026-12-14",prices:rows,priceStatus:{attempted:"2026-12-14",verifiedCount:12,totalModels:12,addedModels:["gpt-1"]}};
+  const ids=html=>[...html.matchAll(/data-price="([^"]+)"/g)].map(m=>m[1]);
+  const first=context.prices(data);
+  assert.deepEqual(ids(first),["gpt-11","gpt-11-a","gpt-10","gpt-9","gpt-8","gpt-7","gpt-6","gpt-5","gpt-4","gpt-3"]);
+  assert.equal(rows[0].model,"local");
+  assert.match(first,/12\/12.*另有1个仅在本机识别/);
+  panels.priceModel="gpt-3";
+  rows.reverse();
+  assert.deepEqual(ids(context.prices(data)),ids(first));
+  rows.push({...rows[0],model:"gpt-12",releasedOn:"2026-04-01"});
+  const second=context.prices(data);
+  assert.deepEqual(ids(second),["gpt-3","gpt-2","gpt-1","local"]);
+  assert.match(second,/<option value="gpt-3" selected>gpt-3 · 2026-03-03/);
+  assert.match(second,/<h2>gpt-3<\/h2>/);
+  assert.match(second,/日期待核实/);
+  panels.priceScope="local";
+  assert.deepEqual(ids(context.prices(data)),["local"]);
+  panels.priceScope="added";
+  assert.deepEqual(ids(context.prices(data)),["gpt-1"]);
+  panels.priceScope="";panels.search="GPT-1";
+  assert.deepEqual(ids(context.prices(data)),["gpt-12","gpt-11","gpt-11-a","gpt-10","gpt-1"]);
+});

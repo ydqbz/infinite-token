@@ -259,7 +259,7 @@
     const unit=Math.pow(10,Math.floor(Math.log10(max||1)));
     const ceiling=max ? ([1,2,4,5,8,10].find(v=>v*unit>=max)||10)*unit : 1;
     const old=plot.lastCeiling, end=displaySecond;
-    const slide=plot.lastEnd===end-1 && rates.has(end-1) && rates.has(end) &&
+    const slide=max>0 && plot.lastEnd===end-1 && rates.has(end-1) && rates.has(end) &&
       !inspecting && root.dataset.motion!=='off' && !document.hidden;
     plot.lastCeiling=ceiling;
     plot.lastEnd=end;
@@ -507,9 +507,25 @@
     return [...seen.values()].sort((a,b)=>b.second-a.second);
   }
 
-  function desktopReading(){
+  function desktopSignals(){
+    if(failure || !snapshot || Date.now()/1000-snapshot.second>5)return {};
+    return snapshot.activity||{};
+  }
+
+  function desktopReading(withHistory=false){
     const latest = rates.get(displaySecond);
-    return {rate:formatRate(latest?.rate ?? null)};
+    const reading = {rate:formatRate(latest?.rate ?? null)};
+    if(withHistory && snapshot){
+      // Same seconds and smoothing as Boost. Preserve holes as holes, including
+      // the provisional tail during a timeout. Zero is a real idle reading.
+      const history=[];
+      for(let s=Math.max(snapshot.started, displaySecond-29);s<=displaySecond;s++){
+        const sample=rates.get(s);
+        history.push(sample && !sample.gap ? +sample.rate.toFixed(3) : null);
+      }
+      reading.rateHistory=history;
+    }
+    return reading;
   }
 
   function wake(){
@@ -534,6 +550,6 @@
     window.addEventListener('pageshow',syncStream);
     sync();
   }
-  window.InfiniteBoost={sync,setActive,desktopMode,desktopReading,desktopModels,wake,get active(){return active;}};
+  window.InfiniteBoost={sync,setActive,desktopMode,desktopReading,desktopModels,desktopSignals,wake,get active(){return active;}};
   init();
 })();

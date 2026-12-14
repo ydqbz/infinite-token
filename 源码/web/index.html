@@ -115,20 +115,14 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.0">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.1">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>桌面额度条</dt><dd>点击图标选择工具，双击数字打开主窗口。双工具模式优先显示剩余比例最低的周期，悬停查看各自的额度详情。</dd></div>
-      <div><dt>锁定与解锁</dt><dd>点右端小锁后，鼠标可穿过长条操作下方应用。再点一次小锁即可解锁，也可从设置或托盘菜单解锁。</dd></div>
-      <div><dt>外观与停靠</dt><dd>在设置中选择显示内容、大小、不透明度和停靠位置。调整主题色时，悬浮窗同步预览。解锁后支持拖动吸附。</dd></div>
-      <div><dt>订阅额度</dt><dd>Codex可设为只看周额度。打开Antigravity的“查看用量”后，可同步可读的模型组额度，也可导入额度截图并核对。</dd></div>
-      <div><dt>用量与归属</dt><dd>用量流向支持按模型或项目查看。项目账本会单列项目外的独立会话，支持指定项目和撤销。Antigravity用量与订阅余额分开显示。</dd></div>
-      <div><dt>模型与计价</dt><dd>打开模型明细、Boost或悬浮窗可按秒检查新用量，支持读取Antigravity的本地计量。发现新型号会核对官方费率，也可以在模型明细中手动刷新。</dd></div>
-      <div><dt>实时与账本</dt><dd>Boost按工具分别估算速率，空闲时暂停扣减。多模型会话可展开核对，价格表可筛选部分计价的用量。长日志增量入账，历史流向按天缓存。</dd></div>
-      <div><dt>系统托盘</dt><dd>默认关闭主窗口会收起到托盘。单击托盘图标或再次启动可恢复原窗口，右键选择“退出 Infinite Token”可完全退出。</dd></div>
-      <div><dt>按需开启</dt><dd>在“设置”中可开启全局快捷键，使用Ctrl+Alt+I唤起主窗口，Ctrl+Alt+T切换悬浮窗，Ctrl+Alt+B切换Boost。使用默认账本时还可选择登录Windows后静默启动。</dd></div>
-      <div><dt>启动动画</dt><dd>打开应用时，三个像素点会用你的主题色画出∞标志。点一下或按Esc可跳过，开启“减少动态效果”后直接进入首页。</dd></div>
+      <div><dt>悬浮窗运行提醒</dt><dd>图标发光表示正在运行或刚有用量，绿色对勾表示有对话完成，琥珀色感叹号表示等你回复。展开可查看“运行状态”。提示音默认关闭。</dd></div>
+      <div><dt>实时曲线与自定义布局</dt><dd>单工具和双工具切换时保持等宽。在“设置”的“桌面悬浮窗”里可预览左右内容，选择仅曲线、仅数字或同时显示。</dd></div>
+      <div><dt>Antigravity计量与额度</dt><dd>改进长会话的增量入账，支持更多Gemini型号。读取用量面板或导入截图时，可分别识别Gemini与Claude和GPT的额度池。</dd></div>
+      <div><dt>价格表按发布日期排列</dt><dd>新发布的模型排在前面，日期待核实的排在末尾。补充Google模型目录，官网核价遇到短暂故障后最快2分钟自动重试。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

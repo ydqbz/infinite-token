@@ -65,6 +65,28 @@ test("idle and gaps don't create actual arrivals or make lost readings zero",()=
   assert.equal(m.contribution(frameWithGap.points,start,start+10,start+1).samples,0);
 });
 
+test("strip uses one shared sample per second, distinguishing idle from gaps",()=>{
+  const m=meter();
+  assert.equal(m.desktopReading(true).rateHistory,undefined);
+  const rows=Array.from({length:40},(_,i)=>point(i));
+  rows[36]=point(36,[codex(258),gemini(61)]);
+  rows[37].partial=true;
+  rows.splice(38,1);
+  const latest=m.feed(frame(...rows));
+  const read=m.desktopReading(true);
+  assert.equal(m.desktopReading().rateHistory,undefined);
+  assert.equal(read.rateHistory.length,30);
+  assert.equal(read.rateHistory[0],0);
+  assert.ok(read.rateHistory[26]>0);
+  assert.equal(read.rateHistory[27],null);
+  assert.equal(read.rateHistory[28],null);
+  assert.equal(read.rateHistory[29],+latest.rate.toFixed(3));
+  m.feed(frame(...rows));
+  assert.deepEqual(m.desktopReading(true),read);
+  m.feed({...frame(point(42)),started:start+42});
+  assert.deepEqual([...m.desktopReading(true).rateHistory],[0]);
+});
+
 test("the default contribution sums 60 seconds by tool and model while inspection counts a single second",()=>{
   const m=meter();
   const points=[point(0,[codex(7000)]),point(1,[codex(100),codex(12,"sol")]),
@@ -117,7 +139,85 @@ test("only a reported zero can confirm exhaustion of a percentage window",()=>{
   assert.equal(pace.estimate({...low,remaining:0},start+2).seconds,0);
 });
 
-async function desktop(rows,active){
+test("hidden strip requests only the revision rollup and catches up when restored",async()=>{
+  const calls=[],sent=[];
+  const bridge={addEventListener(){},postMessage(msg){sent.push(JSON.parse(msg.slice(8)));}};
+  const api={desktopMode(){},desktopModels:()=>[],desktopReading:show=>({rate:"4",rateHistory:show?[4]:undefined})};
+  const buttons={setAttribute(){}};
+  let loads=0;
+  const context={
+    document:{querySelector:()=>null,addEventListener(){},documentElement:{dataset:{}}},
+    window:{chrome:{webview:bridge},addEventListener(){}},InfiniteBoost:api,
+    StudioInsights:{desktopTheme:()=>({}),desktopQuota:sourceName=>({sourceName,windows:[]}),loadQuota(){}},
+    $:()=>buttons,localDate:()=>"2026-01-02",load:()=>loads++,
+    shortValue:String,partial:()=>false,displayCost:()=>"0",
+    state:{data:{today:"2026-01-02",todayTotals:{tokens:2},status:{changeId:2}}},
+    get:async path=>{calls.push(path);return {today:{tokens:20},todayTotals:{tokens:33},week:[20]};}
+  };
+  const strip=runInNewContext(script("desktop").replace('  send("ready");','  return {sync,deferUsage,update};'),context);
+  const options={tool:"Codex",peer:"none",floating:true,first:"rate",last:"tokens"};
+  strip.sync({hidden:true,options});
+  await new Promise(setImmediate);
+  assert.equal(strip.deferUsage(3),true);
+  strip.update();
+  await new Promise(setImmediate);
+  assert.equal(loads,0);
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(path=>path==="/api/desktop-activity?source=Codex&totals=1"));
+  assert.equal(sent.at(-1).today,"33");
+  assert.equal(sent.at(-1).toolTokens,"20");
+  assert.deepEqual(sent.at(-1).rateHistory,[4]);
+  strip.sync({hidden:false,options:{...options,peer:"Antigravity"}});
+  assert.equal(loads,1);
+  assert.deepEqual(sent.at(-1).rateHistory,[4]);
+  strip.sync({hidden:false,options:{...options,peer:"Antigravity",dualRate:"number"}});
+  assert.equal(sent.at(-1).rateHistory,undefined);
+  assert.equal(strip.deferUsage(4),false);
+});
+
+test("dual stats follow the selected peer without leaking the last tool's counters",async()=>{
+  const calls=[],sent=[];
+  const bridge={addEventListener(){},postMessage:msg=>sent.push(JSON.parse(msg.slice(8)))};
+  const context={
+    document:{querySelector:()=>null,addEventListener(){},documentElement:{dataset:{}}},
+    window:{chrome:{webview:bridge},addEventListener(){}},
+    InfiniteBoost:{desktopMode(){},desktopModels:()=>[],desktopReading:on=>({rate:"75",rateHistory:on?[4,75]:undefined})},
+    StudioInsights:{desktopTheme:()=>({}),desktopQuota:sourceName=>({sourceName,windows:[]}),loadQuota(){}},
+    $:()=>({setAttribute(){}}),localDate:()=>"2026-01-02",
+    shortValue:String,partial:v=>v.partial,displayCost:v=>"$"+v.cost,
+    state:{data:{today:"2026-01-02",status:{changeId:2}}},
+    get:async path=>{
+      calls.push(path);
+      const peerToday=path.includes("Antigravity")?{tokens:111,cost:4,partial:true}:{tokens:222,cost:8};
+      return {today:{tokens:30,cost:1},peerToday,week:[30]};
+    }
+  };
+  const strip=runInNewContext(script("desktop").replace('  send("ready");','  return {sync,update};'),context);
+  const options={tool:"Codex",peer:"Antigravity",floating:true,locked:true,dualLeft:"tokens",dualRight:"cost",dualRate:"curve",singleRate:"number",first:"rate",last:"tokens"};
+  const sync=changes=>strip.sync({hidden:false,options:{...options,...changes}});
+  sync({});
+  await new Promise(setImmediate);
+  assert.equal(calls[0],"/api/desktop-activity?source=Codex&peer=Antigravity");
+  assert.equal(sent.at(-1).peerCost,"小计 $4");
+  assert.equal(sent.at(-1).toolTokens,"30");
+  assert.deepEqual(sent.at(-1).rateHistory,[4,75]);
+  sync({peer:"Claude Code",dualRight:"tokens"});
+  assert.equal(sent.at(-1).peerTokens,"—");
+  await new Promise(setImmediate);
+  assert.equal(calls[1],"/api/desktop-activity?source=Codex&peer=Claude%20Code");
+  assert.equal(sent.at(-1).peerTokens,"222");
+  assert.equal(sent.at(-1).toolCost,"$1");
+  sync({dualLeft:"reset",dualRight:"quota"});
+  await new Promise(setImmediate);
+  assert.equal(calls.length,2);
+  assert.equal(sent.at(-1).peerCost,"—");
+  sync({peer:"none"});
+  assert.equal(sent.at(-1).rateHistory,undefined);
+  await new Promise(setImmediate);
+  assert.equal(calls[2],"/api/desktop-activity?source=Codex");
+});
+
+async function desktop(rows,active,signals={}){
   const window={addEventListener(){}, InfiniteBoost:{active:true},
     chrome:{webview:{postMessage(){},addEventListener(){}}}};
   const context={
@@ -125,13 +225,42 @@ async function desktop(rows,active){
     prefs:{codexWeeklyOnly:true},matchMedia:()=>({addEventListener(){}}),
     get:async()=>({providers:sources,windows:rows}),setInterval(){},setTimeout(){},clearTimeout(){},
     Date:class extends Date{static now(){return start*1000;}},
-    InfiniteBoost:{desktopModels:()=>active}
+    InfiniteBoost:{desktopModels:()=>active,desktopSignals:()=>signals}
   };
   const insights=runInNewContext([script("quota-pace"),script("insights"),"StudioInsights;"].join("\n"),context);
   await insights.loadQuota(true);
   return runInNewContext(script("desktop").replace('  send("ready");',
     '  return options=>{host={options};return desktopPair()};'),{...context,StudioInsights:insights});
 }
+
+test("activity follows the selected tools even before token arrival",async()=>{
+  const signals={Codex:{running:1},Antigravity:{waiting:1,askId:"a"}};
+  const pair=await desktop([provider,weekly],[],signals);
+  let view=pair({tool:"Codex",peer:"auto"});
+  assert.equal(view.activity.running,1);
+  assert.equal(view.peerName,"Antigravity");
+  assert.equal(view.peerActivity.askId,"a");
+  view=pair({tool:"Antigravity",peer:"Codex"});
+  assert.equal(view.activity.waiting,1);
+  assert.equal(view.peerActivity.running,1);
+  assert.equal(pair({tool:"Codex",peer:"auto",signals:false}).peerName,"");
+  assert.equal(pair({tool:"Codex",peer:"none"}).peerActivity.askId,undefined);
+});
+
+test("automatic pairing replaces an idle recent tool without swapping the active sides",async()=>{
+  const signals={Codex:{running:1},Antigravity:{running:1}};
+  const pair=await desktop([provider,weekly],[codex(10),gemini(20)],signals);
+  const options={tool:"auto",peer:"auto"};
+  const a=pair(options);
+  delete signals.Codex;
+  const b=pair(options);
+  assert.equal(a.sourceName,b.sourceName);
+  assert.equal(a.peerName,b.peerName);
+  signals["Claude Code"]={waiting:1};
+  const c=pair({tool:"Antigravity",peer:"auto"});
+  assert.equal(c.peerName,"Claude Code");
+  assert.equal(c.peerActivity.waiting,1);
+});
 
 test("dual and single displays agree on exhausted periods and keep both tools' other periods",async()=>{
   const hidden={...provider,window:"5小时额度",remaining:0};

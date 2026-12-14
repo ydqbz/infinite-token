@@ -129,3 +129,15 @@ class DesktopLifecycleTests(unittest.TestCase):
                 else:
                     create.return_value.show.assert_called_once_with(tray=True)
                 create.return_value.close.assert_called_once()
+
+    def test_partial_price_refresh_retries_with_progressive_backoff(self):
+        import datetime as dt
+        now = dt.datetime.now(app.ZONE)
+        ledger = MagicMock()
+        ledger.price_status.return_value = {"state": "partial", "attempted": (now - dt.timedelta(seconds=90)).isoformat()}
+        self.assertFalse(app.needs_refresh(ledger, 0))
+        ledger.price_status.return_value = {"state": "partial", "attempted": (now - dt.timedelta(seconds=125)).isoformat()}
+        self.assertTrue(app.needs_refresh(ledger, 0))
+        self.assertFalse(app.needs_refresh(ledger, 1))
+        ledger.price_status.return_value = {"state": "ok", "attempted": (now - dt.timedelta(seconds=600)).isoformat()}
+        self.assertFalse(app.needs_refresh(ledger, 0))

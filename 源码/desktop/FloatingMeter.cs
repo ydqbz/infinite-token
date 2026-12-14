@@ -26,7 +26,12 @@ internal sealed partial class FloatingMeter : Form
     internal Rectangle StripBounds { get { return new Rectangle(anchor.X,anchor.Y,Px(StripWidth),Px(Header)); } }
     private bool Dual { get { return !String.IsNullOrEmpty(Summary.peerName); } }
     internal StripReading Summary = new StripReading();
-    private const int W = 354, Header = 46, Extra = 272;
+    // Switching between tools or metrics must never change the dock or unlock target.
+    private const int W = 454, Header = 46, Extra = 272;
+    private const int ToolEnd = 116, FocusToolEnd = 135, PeerStart = 304;
+    private string dualLeft = "quota", dualRight = "quota", dualRate = "both", singleRate = "both";
+    private bool ShowRate { get { return Dual || primary == "rate" || secondary == "rate"; } }
+    private bool RateFirst { get { return !Dual && primary == "rate" && singleRate != "number"; } }
     private int StripWidth { get { return W; } }
     private string primary = "quota", secondary = "smart";
     private bool sessions, selecting;
@@ -44,6 +49,7 @@ internal sealed partial class FloatingMeter : Form
     private readonly Timer frames = new Timer();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly Font valueFont = new Font("Segoe UI Semibold", 17, FontStyle.Regular, GraphicsUnit.Pixel);
+    private readonly Font rateFont = new Font("Segoe UI Semibold", 18, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font smallFont = new Font("Microsoft YaHei UI", 12, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font metricFont = new Font("Segoe UI Semibold", 14, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font actionFont = new Font("Microsoft YaHei UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -60,7 +66,7 @@ internal sealed partial class FloatingMeter : Form
     // Always save the reading strip, not the temporarily expanded bounds.
     private Rectangle workArea;
     private Point anchor, preferred, downScreen, downAnchor;
-    private enum Zone { Body, Open, Close, Boost, Plot, Lock, SummaryTab, RecentTab, Pin, Refresh, Tool, Peer }
+    private enum Zone { Body, Open, Close, Boost, Plot, Lock, SummaryTab, RecentTab, SignalTab, Pin, Refresh, Tool, Peer }
     private Zone hover, down;
 
     internal FloatingMeter()
@@ -89,12 +95,17 @@ internal sealed partial class FloatingMeter : Form
     }
 
     internal void Configure(bool pinned, int opacityPercent, bool compact, bool reducedMotion, bool snap,
-                            bool locked = false, int scalePercent = 100, string first = "quota", string last = "smart")
+                            bool locked = false, int scalePercent = 100, string first = "quota", string last = "smart",
+                            string singleRate = "both", string dualLeft = "quota", string dualRight = "quota", string dualRate = "both")
     {
         int nextZoom = Math.Max(85, Math.Min(130, scalePercent));
         bool resize = this.locked != locked || zoom != nextZoom;
         zoom = nextZoom;
         primary = first; secondary = last;
+        this.singleRate = singleRate;
+        this.dualLeft = dualLeft;
+        this.dualRight = dualRight;
+        this.dualRate = dualRate;
         if (this.locked != locked)
         {
             this.locked = locked;
@@ -243,7 +254,9 @@ internal sealed partial class FloatingMeter : Form
         this.boost = boost;
         AccessibleName = String.Format("全部工具总速率 {0} Token/秒，{1} 剩余 {2}，{3} 今日 {4} Token，API折算 {5}",
             rate, provider, quota, Summary.sourceName, Summary.toolTokens, Summary.toolCost);
-        if (Dual) AccessibleName += "，" + Summary.peerName + " " + Summary.peerPeriod + " 剩余 " + Summary.peerQuota;
+        UpdateSignals(now);
+        if (Dual) AccessibleName += "，" + Summary.peerName + " " + Summary.peerPeriod + " 剩余 " + Summary.peerQuota
+            + "，今日 " + Summary.peerTokens + " Token，API折算 " + Summary.peerCost;
         RefreshSurface();
     }
 
@@ -252,6 +265,10 @@ internal sealed partial class FloatingMeter : Form
         shrinkAt = 0;
         float to = show ? 1 : 0;
         if (target == to) return;
+        if (show && signals && (Summary.activity.waiting > 0 || (Dual && Summary.peerActivity.waiting > 0))) {
+            signalTab = true;
+            sessions = false;
+        }
         origin = expansion;
         target = to;
         travel = clock.ElapsedMilliseconds;
@@ -293,15 +310,14 @@ internal sealed partial class FloatingMeter : Form
         Present();
         SyncUnlock();
         // Hidden rate changes must not spin up the animation loop on every sample.
-        bool showRate = !Dual && (primary == "rate" || secondary == "rate");
         bool tweening = !reduced && (expansion != target ||
-            (showRate && !Double.IsNaN(oldRate) && now - rateStart < 500) ||
+            (ShowRate && (Dual?dualRate:singleRate)!="curve" && !Double.IsNaN(oldRate) && now - rateStart < 500) ||
             (!Double.IsNaN(oldQuota) && now - quotaStart < 500));
         bool glow = boost && !reduced && Number(rate) > 0;
         // No background animation clock when idle, hidden or using reduced motion.
         int interval = tweening ? 24 : 85;
         if (frames.Interval != interval) frames.Interval = interval;
-        frames.Enabled = tweening || glow || shrinkAt > 0 || expandAt > 0;
+        frames.Enabled = tweening || glow || shrinkAt > 0 || expandAt > 0 || SignalsAnimating();
     }
 
     private Zone Hit(Point client)
@@ -313,8 +329,9 @@ internal sealed partial class FloatingMeter : Form
         {
             if (x >= W - 38) return Zone.Lock;
             // Keep both readouts available for dragging and double-clicking.
-            if (Dual && x >= 160 && x < 205) return Zone.Peer;
-            if (x < (Dual ? 45 : 116)) return Zone.Tool;
+            if (Dual && x >= PeerStart && x < PeerStart+45) return Zone.Peer;
+            if (RateFirst && y >= Header/2 && x >= 45) return Zone.Body;
+            if (x < (Dual ? 45 : RateFirst ? FocusToolEnd : ToolEnd)) return Zone.Tool;
             return Zone.Body;
         }
         if (expansion > .95f && detailRatio > 0)
@@ -329,6 +346,7 @@ internal sealed partial class FloatingMeter : Form
                 if (x >= W - 106) return Zone.Pin;
                 if (x > 9 && x < 86) return Zone.SummaryTab;
                 if (x >= 86 && x < 168) return Zone.RecentTab;
+                if (signals && x >= 168 && x < 243) return Zone.SignalTab;
             }
             if (dy >= 230 && dy <= 270) return x >= W - 92 ? Zone.Boost : Zone.Open;
             if (dy >= 42 && dy < 230) return Zone.Plot;
@@ -453,8 +471,9 @@ internal sealed partial class FloatingMeter : Form
         }
         if (down == Zone.Refresh && RequestRefresh != null) RequestRefresh();
         if (down == Zone.Pin && PinDetails != null) PinDetails();
-        if (down == Zone.RecentTab || down == Zone.SummaryTab) {
+        if (down == Zone.RecentTab || down == Zone.SummaryTab || down == Zone.SignalTab) {
             sessions = down == Zone.RecentTab;
+            signalTab = down == Zone.SignalTab;
             RefreshSurface();
         }
         if (down == Zone.Body && compact) { Expand(true); RefreshSurface(); }
@@ -642,6 +661,7 @@ internal sealed partial class FloatingMeter : Form
             frames.Dispose();
             smallFont.Dispose();
             valueFont.Dispose();
+            rateFont.Dispose();
             metricFont.Dispose();
             actionFont.Dispose();
         }

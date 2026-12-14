@@ -390,7 +390,7 @@ class Insights:
             raise ValueError("截图时间无效，请使用当前的用量截图。")
         rows = antigravity_quota.parse_panel(text, observed_at, "ag-image")
         if not rows:
-            raise ValueError("请截取包含Gemini模型、每周和5小时剩余百分比的完整用量面板。")
+            raise ValueError("请截取包含模型组、每周和5小时剩余百分比的完整用量面板。")
         if not antigravity_quota.active_panel(rows, now):
             raise ValueError("这张截图中的额度已过期，请重新截图。")
         self._ag_update("cached", rows)

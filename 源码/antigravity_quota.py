@@ -112,17 +112,27 @@ def parse_snapshot(raw, now):
     return list(rows.values())
 
 
-# The Windows app names the *pool*, not the currently selected model. Only
-# parse a complete Gemini section with two explicitly remaining percentages.
-_HEADER = re.compile(r"gemini(?:模型|models?)")
-_LABEL = re.compile(r"(每周限额|每周上限|weeklylimit|5小时限额|5小时上限|5-?hourlimit)")
-_REMAINING = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,2})?)%(?:剩余|remaining|left)|"
-                        r"(?:剩余|remaining)([0-9]{1,3}(?:\.[0-9]{1,2})?)%")
+# The Windows app names the *pool*, not the currently selected model. Parse each
+# recognized pool header (Gemini and Claude/GPT) and its two remaining percentages.
+_HEADER = re.compile(r"(gemini(?:模型|models?)|claude(?:与|和|&|and)gpt(?:模型|models?))")
+_LABEL = re.compile(
+    r"(每周限额|每周上限|每周限制|周限额|每週上限|weeklylimit(?:remaining)?|"
+    r"5小时限额|5小时上限|5小时限制|5小時限額|5小時上限|五小时限制|五小时限额|5-?hourlimit(?:remaining)?|fivehourlimit(?:remaining)?)"
+)
+_REMAINING = re.compile(
+    r"([0-9]{1,3}(?:[.,][0-9]{1,2})?)%(?:剩余(?:每周限制|五小时限制)?|remaining|left)|"
+    r"(?:剩余(?:每周限制|五小时限制)?|remaining)([0-9]{1,3}(?:[.,][0-9]{1,2})?)%"
+)
 _DURATION = re.compile(
     r"(?:(?P<days>[0-9])(?:天|days?|d))?"
-    r"(?:(?P<hours>[0-9]{1,2})(?:小时|hours?|hrs?|h))?"
-    r"(?:(?P<minutes>[0-9]{1,2})(?:分钟?|minutes?|mins?|m))?")
-_WINDOWS = {"Gemini · 7天额度": 7 * 86400, "Gemini · 5小时额度": 5 * 3600}
+    r"(?:(?P<hours>[0-9]{1,2})(?:小时|小時|hours?|hrs?|h))?"
+    r"(?:(?P<minutes>[0-9]{1,2})(?:分钟?|分鐘?|minutes?|mins?|m))?")
+_WINDOWS = {
+    "Gemini · 7天额度": 7 * 86400,
+    "Gemini · 5小时额度": 5 * 3600,
+    "Claude与GPT · 7天额度": 7 * 86400,
+    "Claude与GPT · 5小时额度": 5 * 3600,
+}
 
 
 def _delay(text, limit):
@@ -130,10 +140,14 @@ def _delay(text, limit):
     # relative times. Never fill in a reset based on the nominal window.
     if text.startswith("resetsin"):
         text = text.removeprefix("resetsin")
-    elif "后重置" in text or "后置" in text:
+        if text.startswith(("<1m", "<1minute")):
+            return 60
+    elif "后重置" in text or "后置" in text or "后重設" in text or "后設" in text:
         # Windows OCR can omit 重 and see the small progress ring as O.
-        text = re.split("后重?置", text, maxsplit=1)[0]
-        suffix = re.search(r"[0-9天小时分钟]+$", text)
+        text = re.split("后[重]?(?:置|設)", text, maxsplit=1)[0]
+        if text.endswith(("不到1分钟", "不到1分鐘", "不到1分", "<1分钟", "<1分鐘", "<1分")):
+            return 60
+        suffix = re.search(r"[0-9天小时小時分钟分鐘]+$", text)
         if not suffix:
             return None
         text = suffix[0]
@@ -148,36 +162,44 @@ def _delay(text, limit):
 
 
 def parse_panel(text, observed_at, origin="ag-app"):
-    """Read only the two metering fields. Never return screenshots, raw text or plan details."""
+    """Read only the metering fields. Never return screenshots, raw text or plan details."""
     if (origin not in ("ag-app", "ag-image") or not isinstance(text, str) or len(text) > 16384
             or type(observed_at) not in (int, float) or not 0 < observed_at < 1e11):
         return []
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lower()
-    header = _HEADER.split(compact)
-    if len(header) != 2:
-        return []
-    section = header[1]
-    labels = list(_LABEL.finditer(section))
-    if len(labels) != 2 or labels[0].start() > 96 or labels[1].start() > 256:
+    parts = _HEADER.split(compact)
+    if len(parts) < 3:
         return []
     rows = {}
-    for index, label in enumerate(labels):
-        window = "Gemini · 5小时额度" if label[0].startswith("5") else "Gemini · 7天额度"
-        end = labels[1].start() if index == 0 else label.end() + 96
-        field = section[label.end():end]
-        match = _REMAINING.match(field)
-        if not match or window in rows:
+    seen_groups = set()
+    for pos in range(1, len(parts), 2):
+        hdr, section = parts[pos], parts[pos + 1]
+        group = "Gemini" if hdr.startswith("gemini") else "Claude与GPT"
+        if group in seen_groups:
             return []
-        value = float(match[1] or match[2])
-        if value > 100:
+        seen_groups.add(group)
+        labels = list(_LABEL.finditer(section))
+        if len(labels) != 2 or labels[0].start() > 96 or labels[1].start() > 256:
             return []
-        delay = _delay(field[match.end():], _WINDOWS[window])
-        rows[window] = _panel_row(window, value, observed_at, observed_at + delay if delay else None, origin)
-    return [rows[window] for window in _WINDOWS]
+        for index, label in enumerate(labels):
+            period = "5小时额度" if label[0].startswith(("5", "five", "五")) else "7天额度"
+            window = f"{group} · {period}"
+            end = labels[1].start() if index == 0 else label.end() + 96
+            field = section[label.end():end]
+            match = _REMAINING.match(field)
+            if not match or window in rows:
+                return []
+            value = float((match[1] or match[2]).replace(",", "."))
+            if value > 100:
+                return []
+            delay = _delay(field[match.end():], _WINDOWS[window])
+            rows[window] = _panel_row(window, value, observed_at, observed_at + delay if delay else None, origin, group)
+    return [rows[window] for window in _WINDOWS if window in rows]
 
 
-def _panel_row(window, value, observed, reset, origin):
-    return dict(provider="Antigravity", window=window, unit="%", remaining=value, sharedGroup="Gemini",
+def _panel_row(window, value, observed, reset, origin, group=None):
+    shared = group or window.split(" · ", 1)[0]
+    return dict(provider="Antigravity", window=window, unit="%", remaining=value, sharedGroup=shared,
                 observedAt=observed, resetAt=reset, resetEstimated=reset is not None, origin=origin)
 
 
@@ -194,13 +216,20 @@ def read_cache(path, now):
                 or origin not in ("ag-app", "ag-image")):
             return []
         rows = []
-        for window, limit in _WINDOWS.items():
-            amount, reset = doc[window]
-            if type(amount) not in (int, float) or not 0 <= amount <= 100:
+        for group in ("Gemini", "Claude与GPT"):
+            pair = (f"{group} · 7天额度", f"{group} · 5小时额度")
+            present = [w for w in pair if w in doc]
+            if not present:
+                continue
+            if len(present) != 2:
                 return []
-            if reset is not None and (type(reset) not in (int, float) or not stamp < reset <= stamp + limit):
-                return []
-            rows.append(_panel_row(window, amount, stamp, reset, origin))
+            for window in pair:
+                amount, reset = doc[window]
+                if type(amount) not in (int, float) or not 0 <= amount <= 100:
+                    return []
+                if reset is not None and (type(reset) not in (int, float) or not stamp < reset <= stamp + _WINDOWS[window]):
+                    return []
+                rows.append(_panel_row(window, amount, stamp, reset, origin, group))
         return rows
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
         return []
@@ -297,7 +326,7 @@ def watch(stop, update):
         update("unavailable", [])
         return
     helper = Path(__file__).resolve().parent / "native-host" / "InfiniteToken.Antigravity.exe"
-    if not getattr(sys, "frozen", False) or not helper.is_file():
+    if not helper.is_file():
         update("unreadable", [])
         return
     verified = None

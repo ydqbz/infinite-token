@@ -14,6 +14,7 @@ from pathlib import Path
 
 import adapters
 import extra_sources
+import historical_rates
 import pricing
 import migration
 import session_summaries
@@ -74,7 +75,8 @@ class Ledger:
         self._live_files = set()
         # Owned by worker_lock. Eviction or restart simply replays the next
         # changed file using the same idempotent full importer as a manual scan.
-        self._codex_cursors = collections.OrderedDict()
+        self._codex_cursors = {}
+        self._topic_cursors = {}
         self.live_busy = False
         self.change_id = 0
         self._price_status = pricing.status(self.directory)
@@ -324,7 +326,7 @@ class Ledger:
         return company, cost
 
     def _sync_rates(self, db):
-        signature = "1.5.0-daily-ag3:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
+        signature = "1.5.1-daily-ag1:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
         prior = db.execute("SELECT v FROM meta WHERE k='price_signature'").fetchone()
         if prior and prior[0] == signature:
             return
@@ -341,6 +343,14 @@ class Ledger:
         db.execute("INSERT OR REPLACE INTO meta VALUES('price_signature',?)", (signature,))
         db.execute("UPDATE meta SET v=v+1 WHERE k='revision'")
 
+    @staticmethod
+    def _retain_cursor(cache, path, cursor):
+        # Scans visit newest first. FIFO eviction would retain the oldest
+        # logs instead of the active ones when many files changed at once.
+        cache[path] = cursor
+        if len(cache) > 12:
+            del cache[min(cache,key=lambda p:cache[p].mtime)]
+
     def _import_file(self, source, path, stat, version, *, live=False):
         # The file marker commits together with its rows. An interrupted scan retries
         # the entire file, and identical IDs never create a second ledger entry.
@@ -348,7 +358,7 @@ class Ledger:
         cursor = None
         with self.db() as db, ExitStack() as readers:
             parse = extra_sources.parse_file if extra_sources.handles(source) else adapters.parse_file
-            replaced_sessions = set()
+            ag_seen = {} if source == "Antigravity" else None
             assigned = {}
             legacy = source == "Codex" and db.execute("SELECT 1 FROM legacy_codex LIMIT 1").fetchone()
             changes_before = db.total_changes
@@ -409,12 +419,8 @@ class Ledger:
                         # This same file proves the previous native match is
                         # accounted for elsewhere. Restore the surviving row.
                         db.execute("DELETE FROM codex_pairs WHERE summary_uid=? AND session=?", (key,session))
-                if source == "Antigravity" and session not in replaced_sessions:
-                    # DB and transcript can describe the same generation with different IDs.
-                    # The adapter chooses one full, measurable source per client/session.
-                    db.execute("DELETE FROM events WHERE source=? AND session=? AND json_extract(payload,'$.detail')=?",
-                               (source,session,event.get("detail")))
-                    replaced_sessions.add(session)
+                if ag_seen is not None:
+                    ag_seen.setdefault((session, event.get("detail")), set()).add(str(key))
                 company, cost = self._price(event,day)
                 if model not in self.rate_book.latest:
                     unknown.add(model)
@@ -434,6 +440,17 @@ class Ledger:
                      json.dumps(event,ensure_ascii=False,separators=(",",":"))))
             # The parser identified both representations in the same log.
             # Retire only the exact summary, atomically with the native insert.
+            if ag_seen:
+                for (sess, detail), uids in ag_seen.items():
+                    stale = [
+                        r[0] for r in db.execute(
+                            "SELECT uid FROM events WHERE source=? AND session=? AND json_extract(payload,'$.detail') IS ?",
+                            (source, sess, detail),
+                        ) if r[0] not in uids
+                    ]
+                    if stale:
+                        db.executemany("DELETE FROM events WHERE source=? AND uid=?",
+                                       ((source, uid) for uid in stale))
             if paired.consumed:
                 db.executemany("INSERT OR IGNORE INTO codex_consumed VALUES(?,?)", paired.consumed)
             for (summary_uid, owner), native_uid in paired.items():
@@ -466,24 +483,22 @@ class Ledger:
             db.execute("INSERT OR REPLACE INTO files(source,path,size,mtime,error) VALUES(?,?,?,?,?)",
                        (source,str(path),stat.st_size,version,""))
         if cursor and cursor.context is not None:
-            self._codex_cursors[path] = cursor
-            if len(self._codex_cursors) > 12:
-                self._codex_cursors.popitem(last=False)
+            self._retain_cursor(self._codex_cursors,path,cursor)
         # Signal only after the import commits. No log-derived IDs leave the machine.
         if unknown:
             self.notice_models(unknown)
 
-    def request_scan(self, after_current=False):
+    def request_scan(self, after_current=False, *, incremental=False):
         with self.lock:
             if self.state["scanning"]:
                 if after_current:
                     self._rescan_requested = True
                 return self.state.copy()
             self.state.update(scanning=True, message="正在查找本地用量记录")
-        threading.Thread(target=self._scan, daemon=True, name="local-import").start()
+        threading.Thread(target=self._scan, kwargs={"incremental":incremental}, daemon=True, name="local-import").start()
         return self.status()
 
-    def _index_session_summaries(self):
+    def _index_session_summaries(self, *, incremental=False):
         # Use independent file markers: upgrading must backfill old conversations
         # without replaying already-accounted events or changing their prices.
         with self.db() as db:
@@ -532,7 +547,8 @@ class Ledger:
                     else:
                         newest = max(newest,wal.st_mtime_ns)
                         signature += f":{wal.st_size}:{wal.st_mtime_ns}"
-                if previous.get((source,str(path))) != signature:
+                recheck = not incremental and path in self._topic_cursors and self._topic_cursors[path].resumed
+                if recheck or previous.get((source,str(path))) != signature:
                     tasks.append((source,path,signature,newest))
             except FileNotFoundError:
                 continue
@@ -542,7 +558,13 @@ class Ledger:
         for i,(source,path,signature,newest) in enumerate(tasks,1):
             self._update(message=f"正在补齐会话摘要（{i}/{len(tasks)}）")
             try:
-                descriptions = session_summaries.read_summaries(source,path)
+                checkpoint = self._topic_cursors.pop(path,None)
+                if incremental and source=="Codex" and path.suffix==".jsonl" and (source,path) not in indexes:
+                    checkpoint = checkpoint or adapters.AppendCheckpoint()
+                    descriptions = session_summaries.read_summaries(source,path,cursor=checkpoint)
+                else:
+                    checkpoint = None
+                    descriptions = session_summaries.read_summaries(source,path)
                 parents = None
                 if (source,path) in indexes and path.suffix == ".sqlite":
                     parents = self._read_codex_parents(path)
@@ -561,6 +583,8 @@ class Ledger:
                     db.execute("DELETE FROM session_descriptions WHERE source=? AND path=?", (source,str(path)))
                     db.executemany("INSERT INTO session_descriptions VALUES(?,?,?,?,?,?,?)", rows)
                     db.execute("INSERT OR REPLACE INTO summary_files VALUES(?,?,?)", (source,str(path),signature))
+                if checkpoint and checkpoint.context is not None:
+                    self._retain_cursor(self._topic_cursors,path,checkpoint)
             except Exception:
                 # A locked DB or incomplete compressed file must retain its last
                 # successful summary and be retried on the next background scan.
@@ -599,7 +623,7 @@ class Ledger:
                 return topic,"parent"
         return None,None
 
-    def _scan(self):
+    def _scan(self, *, incremental=False):
         try:
             with self.worker_lock:
                 roots = {name:list(paths) for name,paths in adapters.discover().items()}
@@ -623,7 +647,10 @@ class Ledger:
                                 stat = path.stat()
                                 version = self._file_version(source, path, stat)
                                 marker = previous.get((source,str(path)))
-                                if not marker or marker[:2] != (stat.st_size,version) or marker[2] not in ("","NoMeasuredUsage","UnsupportedFormat"):
+                                cursor = self._codex_cursors.get(path) if source=="Codex" else None
+                                recheck = cursor and (cursor.identity_for(stat)!=cursor.identity or
+                                                      (not incremental and cursor.resumed))
+                                if recheck or not marker or marker[:2] != (stat.st_size,version) or marker[2] not in ("","NoMeasuredUsage","UnsupportedFormat"):
                                     tasks.append((source,path,stat,version))
                             except OSError:
                                 errors[source] += 1
@@ -631,7 +658,12 @@ class Ledger:
                 for i,(source,path,stat,version) in enumerate(tasks,1):
                     self._update(message=f"正在读取{source}（{i}/{len(tasks)}）")
                     try:
-                        self._import_file(source,path,stat,version)
+                        # Scheduled scans can reuse the same committed append
+                        # state as Boost. Explicit refreshes still reparse changes.
+                        try:
+                            self._import_file(source,path,stat,version,live=incremental and source=="Codex")
+                        except adapters.ReplayCodex:
+                            self._import_file(source,path,stat,version)
                     except Exception as exc:
                         if type(exc).__name__ not in ("NoMeasuredUsage","UnsupportedFormat"):
                             errors[source] += 1
@@ -656,7 +688,7 @@ class Ledger:
                 message = f"已完成扫描，本次读取{len(tasks)}个文件"
                 if errors:
                     message += "，部分文件读取失败（" + "、".join(f"{s} {n}" for s,n in errors.items()) + "）"
-            failures = self._index_session_summaries()
+            failures = self._index_session_summaries(incremental=incremental)
             if failures:
                 message += f"，{failures}个摘要来源待重试"
             self._update(updated=stamp,message=message)
@@ -804,6 +836,11 @@ class Ledger:
                 catalog.append(dict(model=name, title=name, company=provider or "未知", url=url, evidenceUrl=url,
                                     applicable=False, evidenceState="unpriced", priceSource="待核实官方价格",
                                     usedTokens=usage[name], pricedTokens=priced[name]))
+            # Only enrich these copies, never the cached rate evidence.
+            for row in catalog:
+                launch = historical_rates.CATALOG_RELEASES.get(row["model"])
+                if launch:
+                    row["releasedOn"], row["releaseUrl"] = launch
             catalog.sort(key=lambda row: -row["usedTokens"])
             notes = {r["source"]:r for r in db.execute("SELECT * FROM notes")}
             failures = dict(db.execute("SELECT source,COUNT(*) FROM files WHERE present=1 AND error NOT IN ('','NoMeasuredUsage','UnsupportedFormat') GROUP BY source"))

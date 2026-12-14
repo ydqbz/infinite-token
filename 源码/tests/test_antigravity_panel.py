@@ -120,3 +120,21 @@ class PanelTests(unittest.TestCase):
             update.assert_any_call("unreadable", [])
             update.assert_any_call("live", probe.return_value)
             self.assertEqual(signature.call_count, 3)
+
+    def test_multi_pool_panels_and_new_desktop_labels(self):
+        both = ("使用量\nGemini 模型\n每周限制 92% 剩余\n6天12小时后重置\n五小时限制 100% 剩余\n"
+                "Claude 和 GPT 模型\n周限额 75% 剩余\n不到 1 分钟后重置\n5小时限额 40% 剩余")
+        rows = ag.parse_panel(both, 2000, "ag-app")
+        self.assertEqual([(r["window"], r["remaining"], r["sharedGroup"]) for r in rows], [
+            ("Gemini · 7天额度", 92.0, "Gemini"),
+            ("Gemini · 5小时额度", 100.0, "Gemini"),
+            ("Claude与GPT · 7天额度", 75.0, "Claude与GPT"),
+            ("Claude与GPT · 5小时额度", 40.0, "Claude与GPT"),
+        ])
+        self.assertEqual(rows[2]["resetAt"], 2060)
+        english = "Usage Gemini Models Weekly Limit 88% remaining Resets in <1m Five Hour Limit 99.5% remaining Claude and GPT models Weekly Limit 50% left 5-hour limit 60% remaining Resets in 2h"
+        self.assertEqual(len(ag.parse_panel(english, 1000, "ag-image")), 4)
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / "panel.json"
+            ag.write_cache(cache, rows)
+            self.assertEqual(ag.read_cache(cache, 2005), rows)

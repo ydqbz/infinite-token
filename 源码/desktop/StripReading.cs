@@ -5,6 +5,20 @@ using System.Text.RegularExpressions;
 // Session identifiers, titles and paths never enter this component.
 internal sealed class StripReading
 {
+    public sealed class Activity {
+        public int running { get; set; }
+        public int waiting { get; set; }
+        public int completed { get; set; }
+        public string askId = "", doneId = "";
+        public string[] details = new string[0];
+        internal bool Valid() {
+            if (running < 0 || waiting < 0 || completed < 0 ||
+                !Safe(askId) || !Safe(doneId) || details == null || details.Length > 3) return false;
+            foreach (var detail in details) if (!Safe(detail)) return false;
+            return true;
+        }
+    }
+    public Activity activity = new Activity(), peerActivity = new Activity();
     public sealed class Period {
         public string period { get; set; }
         public string value { get; set; }
@@ -16,6 +30,8 @@ internal sealed class StripReading
         public string tokens { get; set; }
     }
     public string rate { get; set; }
+    // One value per second, oldest first. A gap is distinct from an idle second.
+    public double?[] rateHistory { get; set; }
     public string quota { get; set; }
     public string provider { get; set; }
     public string today { get; set; }
@@ -34,6 +50,8 @@ internal sealed class StripReading
     public string panel { get; set; }
     public string accent { get; set; }
     public string peerName { get; set; }
+    public string peerTokens { get; set; }
+    public string peerCost { get; set; }
     public Period[] peerWindows { get; set; }
     public string peerFreshness { get; set; }
     public string peerPeriod { get; set; }
@@ -47,20 +65,24 @@ internal sealed class StripReading
         sourceName = "Codex"; freshness = "正在读取"; bg="#19171d"; panel="#252229"; accent="#8921e4";
         peerWindows = new Period[0];
         peerFreshness=mainModel=peerModel=peerName=peerPeriod=peerQuota=peerReset="";
-        toolTokens = toolCost = weekSum = "—";
+        toolTokens = toolCost = peerTokens = peerCost = weekSum = "—";
+        rateHistory = new double?[0];
         week = new double[0]; windows = new Period[0]; recent = new Session[0];
     }
     private static bool Safe(string text) {
         return text != null && text.Length <= 56 && !Regex.IsMatch(text, @"[\p{Cc}\p{Cf}]");
     }
     internal bool Valid() {
+        if (activity == null || peerActivity == null || !activity.Valid() || !peerActivity.Valid()) return false;
         if (!MeterPalette.Valid(bg)||!MeterPalette.Valid(panel)||!MeterPalette.Valid(accent))return false;
-        foreach (string value in new[]{peerName,peerPeriod,peerQuota,peerReset,peerFreshness,mainModel,peerModel})
+        foreach (string value in new[]{peerName,peerTokens,peerCost,peerPeriod,peerQuota,peerReset,peerFreshness,mainModel,peerModel})
             if(!Safe(value))return false;
-        if (week == null || (week.Length != 0 && week.Length != 7) ||
+        if (rateHistory == null || rateHistory.Length > 30 ||
+            week == null || (week.Length != 0 && week.Length != 7) ||
             windows == null || windows.Length > 2 || peerWindows == null || peerWindows.Length > 2 ||
             recent == null || recent.Length > 3) return false;
         foreach (double n in week) if (!(n >= 0 && n <= 1e18)) return false;
+        foreach (double? n in rateHistory) if (n.HasValue && !(n >= 0 && n <= 1e18)) return false;
         foreach (var collection in new[] { windows, peerWindows })
             foreach (var p in collection)
                 if (p == null || !Safe(p.period) || !Safe(p.value) || !Safe(p.reset)) return false;

@@ -4,10 +4,13 @@
 .pricing-page .price-list { min-width:0; }
 .price-list .list-pager { margin:0; padding:10px 12px; }
 .price-list .list-pager > div { margin-left:auto; }
+.price-list-head { flex-wrap:wrap; gap:4px 8px; }
 .price-row { gap:9px; }
 .price-row-name { flex:1; min-width:0; }
 .price-row-name small, .price-identity .subtext { overflow-wrap:anywhere; }
-.price-row-status { display:grid; justify-items:end; gap:2px; }
+.price-row-status { display:grid; justify-items:end; gap:2px; font-variant-numeric:tabular-nums; }
+.price-row-status time { white-space:nowrap; }
+.price-detail .footnote { display:flex; flex-wrap:wrap; gap:6px 14px; }
 .price-added { display:inline-block; font-size:11px; font-weight:600; color:var(--accent-visible); }
 .price-tools select, .price-tools input { min-width:0; max-width:100%; }
 .price-tools select { text-overflow:ellipsis; }
@@ -48,6 +51,11 @@ html[data-motion="off"] .price-indicator { animation:none !important; }
 .rate-change ul {padding:0;list-style:none;}
 .rate-change li {display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding:6px 0;}
 .rate-change strong {color:var(--ink);}
+@container (min-width:691px) and (max-width:1000px) {
+ .pricing-page .price-layout { grid-template-columns:minmax(250px,29%) minmax(0,1fr); }
+ .price-row { gap:7px; padding-inline:10px; }
+ .price-row b { font-size:13px; }
+}
 @container(max-width:690px){
  .pricing-page .price-list {display:block;}
  .pricing-page .price-options {display:none;}
