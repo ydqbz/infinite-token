@@ -9,18 +9,90 @@ import source_paths
 
 # Antigravity App's CortexStepType, CortexStepStatus and ExecutorTerminationReason.
 _USER_INPUT, _PLANNER_RESPONSE, _ASK_QUESTION = 14, 15, 138
-_RUNNING, _DONE, _CANCELED, _GENERATING, _WAITING, _INTERRUPTED = 2, 3, 6, 8, 9, 12
+_PENDING, _RUNNING, _DONE, _CANCELED, _ERROR, _GENERATING, _WAITING, _INTERRUPTED = 1, 2, 3, 6, 7, 8, 9, 12
 _NO_TOOL_CALL = 4
 _MAX_AGE = 15
+# gemini_coder.Step.requested_interaction, then the RequestedInteraction
+# oneof for run_command, file_permission, permission or approval_interaction.
+_REQUEST = 56
+_APPROVALS = {3, 19, 21, 23}
+_TAIL_SIZE = 16
 
-# One snapshot, two primary-key tail reads. Never select step_payload, permissions,
-# gen_metadata, request/config bodies, transcript text or previous conversations.
+# Never SELECT step_payload, permissions, gen_metadata, request/config bodies,
+# transcript text or previous conversations.
 _LATEST = """
     SELECT idx, step_type, status,
            substr(metadata,1,CASE WHEN step_type=15 AND status=3 THEN 80 ELSE 16 END),
            (SELECT substr(data,1,24) FROM executor_metadata ORDER BY idx DESC LIMIT 1)
     FROM steps ORDER BY idx DESC LIMIT 1
 """
+
+
+def _number(blob, limit):
+    """Consume exactly one protobuf varint, without prefetching the next field."""
+    value = 0
+    for shift in range(0, 70, 7):
+        if blob.tell() >= limit:
+            break
+        byte = blob.read(1)[0]
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value
+    raise ValueError("incomplete field")
+
+
+def _approval(blob, kind, status):
+    """Only inspect step headers and the request type. Seek past all bodies."""
+    limit = len(blob)
+    # Require the serialized Step to agree with its SQL row. Unknown formats
+    # and completed_interactions (147) are never evidence of a new request.
+    if (_number(blob, limit) != 8 or _number(blob, limit) != kind or
+            _number(blob, limit) != 32 or _number(blob, limit) != status):
+        return False
+    for _ in range(32):
+        if blob.tell() >= limit:
+            break
+        key = _number(blob, limit)
+        if key & 7 != 2:
+            break
+        size = _number(blob, limit)
+        end = blob.tell() + size
+        if end > limit:
+            break
+        if key >> 3 == _REQUEST:
+            tag = _number(blob, end)
+            length = _number(blob, end)
+            return tag & 7 == 2 and tag >> 3 in _APPROVALS and length == end - blob.tell()
+        blob.seek(end)
+    return False
+
+
+def _pending_approvals(con, previous):
+    # Parallel tools can put a new step after the one requiring permission.
+    # Recheck older outstanding requests by primary key, never scan the history.
+    rows = con.execute("SELECT idx,step_type,status FROM steps ORDER BY idx DESC LIMIT ?",
+                       (_TAIL_SIZE,)).fetchall()
+    pending = set()
+    if rows and previous:
+        for idx in previous:
+            if idx < rows[-1][0]:
+                rows.extend(con.execute("SELECT idx,step_type,status FROM steps WHERE idx=?", (idx,)))
+    for idx, kind, status in rows:
+        if kind == _USER_INPUT:
+            break
+        if status not in (_PENDING, _WAITING, _RUNNING) or kind in (_ASK_QUESTION, _PLANNER_RESPONSE):
+            continue
+        try:
+            with con.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+                if _approval(blob, kind, status):
+                    pending.add(idx)
+        except (AttributeError, ValueError):
+            continue
+        except sqlite3.OperationalError as exc:
+            # Older apps can omit step_payload or expose a different wire format.
+            if getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_ERROR:
+                raise
+    return pending
 
 
 def _ended_at(prefix, idx):
@@ -107,13 +179,16 @@ class AntigravitySignals:
         self.started = None
         self.signatures = {}
         self.last = {}
+        self.approvals = {}
 
     def poll(self, roots, now, first, *, files=None):
         if first or self.started is None:
             self.started = now
             self.signatures.clear()
             self.last.clear()
+            self.approvals.clear()
             first = True
+        events = []
         if files is None:
             files = {}
             for root in roots:
@@ -124,7 +199,8 @@ class AntigravitySignals:
                 continue  # A brief failed directory scan must not replay a recent alert.
             self.signatures.pop(old)
             self.last.pop(old, None)
-        events = []
+            if self.approvals.pop(old, None):
+                events.append((old.stem, 'cancel', now, ''))
         for path, cursor in files.items():
             if path.suffix != '.db':
                 continue
@@ -136,6 +212,8 @@ class AntigravitySignals:
                 if first or (previous and previous[0] != revision[0]):
                     self.signatures[path] = revision
                     self.last.pop(path, None)
+                    if self.approvals.pop(path, None):
+                        events.append((path.stem, 'cancel', now, ''))
                     continue
                 # Don't create WAL sidecars for a closed or partially copied database.
                 if len(revision[1]) == 4:
@@ -145,11 +223,16 @@ class AntigravitySignals:
                     with path.open('rb') as stream:
                         if stream.read(20)[18:20] == b'\x02\x02':
                             self.signatures[path] = revision
+                            if self.approvals.pop(path, None):
+                                events.append((path.stem, 'cancel', now, ''))
                             continue
                 uri = path.resolve().as_uri() + '?mode=ro'
+                active = self.approvals.get(path, {})
                 try:
                     with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.01)) as con:
+                        con.execute("BEGIN")
                         row = con.execute(_LATEST).fetchone()
+                        pending = _pending_approvals(con, active)
                 except sqlite3.Error as exc:
                     if getattr(exc, 'sqlite_errorcode', None) in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_NOTADB):
                         self.signatures[path] = revision  # Retry unknown layouts only on change.
@@ -157,6 +240,10 @@ class AntigravitySignals:
                 self.signatures[path] = revision
                 last = self.last.get(path)
                 event = _transition(row, last, now)
+                if not pending and row and row[0] in active and row[2] in (_CANCELED, _INTERRUPTED, _ERROR):
+                    event = row[0], 'cancel', now
+                for idx in active.keys() - pending:
+                    events.append((path.stem, 'answer', now, '', '', active.pop(idx)))
                 if event and event != last:
                     _, kind, stamp = event
                     if now < stamp <= now + 1:
@@ -164,6 +251,15 @@ class AntigravitySignals:
                     elif self.started < stamp <= now and now - stamp < _MAX_AGE:
                         self.last[path] = event
                         events.append((path.stem, kind, stamp, ''))
+                # Approval can be requested long after the tool was created.
+                # Date the transition itself, and only notify once per request.
+                for idx in sorted(pending - active.keys()):
+                    active[idx] = f'approval:{idx}:{now}'
+                    events.append((path.stem, 'ask', now, '', '', active[idx]))
+                if active:
+                    self.approvals[path] = active
+                else:
+                    self.approvals.pop(path, None)
             except (OSError, ValueError, TypeError, OverflowError):
                 continue
         return events

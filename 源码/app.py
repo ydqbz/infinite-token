@@ -28,7 +28,7 @@ from updates import UpdateManager
 from install_update import cleanup_finished, start_install
 from desktop_host import DesktopHost
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -84,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return self.result(self.server.ledger.status())
             if path == "/api/prices/status":
-                return self.result(self.server.ledger.price_status())
+                return self.result(self.server.prices.describe(self.server.ledger.price_status()))
             if path == "/api/preferences":
                 return self.result(self.server.preferences.get())
             if path == "/api/live":
@@ -114,7 +114,9 @@ class Handler(BaseHTTPRequestHandler):
                     days = min(366,max(1,int(query.get("days",["7"])[0])))
                     if path == "/api/flow":
                         return self.result(self.server.flow.read(day,days))
-                    return self.result(self.server.ledger.data(day, days, trend_end=query.get("trendEnd",[None])[0]))
+                    data = self.server.ledger.data(day, days, trend_end=query.get("trendEnd",[None])[0])
+                    data["priceStatus"] = self.server.prices.describe(data["priceStatus"])
+                    return self.result(data)
                 return self.result(self.server.ledger.receipt(day,query.get("model",[None])[0],
                     query.get("source",[None])[0],query.get("period",["day"])[0],query.get("company",[None])[0]))
             if path == "/lifecycle.js":
@@ -193,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,KeyError,TypeError,OSError) as exc:
                 return self.result({"error":str(exc)[:240]},400)
         if path == "/api/window" and self.headers.get("X-App-Instance")==self.server.instance:
+            self.server.prices.check()
             self.server.desktop.show()
             return self.result({"ok":True})
         if path == "/api/heartbeat":
@@ -204,9 +207,9 @@ class Handler(BaseHTTPRequestHandler):
             # Scan and fetch independently. The catalog swap and file imports
             # serialize on the ledger's worker lock to preserve billing order.
             self.server.ledger.request_scan(after_current=True)
-            return self.result(self.server.ledger.refresh_prices(), 202)
+            return self.result(self.server.prices.check(manual=True), 202)
         if path == "/api/prices/refresh":
-            return self.result(self.server.ledger.refresh_prices(),202)
+            return self.result(self.server.prices.check(manual=True),202)
         self.result({"error":"操作不存在"},404)
 
 
@@ -255,31 +258,72 @@ def install_release(server,archive,version,digest,restart_args):
 _RETRY_BACKOFF = (120, 300, 900, 1800, 3600)
 
 
+def next_price_check(status, failures, now):
+    """A retry never defers the following Beijing day's first check."""
+    try:
+        previous = dt.datetime.fromisoformat(str(status.get("attempted")).replace("Z","+00:00"))
+        if previous.tzinfo is None:
+            previous = previous.replace(tzinfo=ZONE)
+        previous = previous.astimezone(ZONE)
+    except (ValueError, OverflowError):
+        return now
+    if previous.date() != now.date():
+        return now
+    midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time(), ZONE)
+    if status.get("state") in ("failed","partial"):
+        seconds = _RETRY_BACKOFF[min(max(0, failures), len(_RETRY_BACKOFF) - 1)]
+        return min(midnight, previous + dt.timedelta(seconds=seconds))
+    return midnight
+
+
 def needs_refresh(ledger, failures=0):
+    now = dt.datetime.now(ZONE)
     status = ledger.price_status()
-    stamp = status.get("attempted")
-    if stamp:
-        try:
-            previous = dt.datetime.fromisoformat(str(stamp).replace("Z","+00:00"))
-            if previous.tzinfo is None:
-                previous = previous.replace(tzinfo=ZONE)
-            moment = dt.datetime.now(ZONE)
-            if status.get("state") in ("failed","partial"):
-                seconds = _RETRY_BACKOFF[min(max(0, failures), len(_RETRY_BACKOFF) - 1)]
-                retry_after = dt.timedelta(seconds=seconds)
-            else:
-                retry_after = dt.timedelta(hours=24)
-            return moment.date() != previous.astimezone(ZONE).date() or moment - previous >= retry_after
-        except ValueError:
-            pass
-    return True
+    return not status.get("refreshing") and next_price_check(status, failures, now) <= now
+
+
+class PriceSchedule:
+    """Share one in-flight request and retry clock across launch, restore and maintenance."""
+    def __init__(self, ledger, enabled):
+        self.ledger = ledger
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.retry_day = None
+        self.failures = 0
+        self.last_discovery = float("-inf")
+
+    def describe(self, status):
+        result = dict(status, autoRefresh=self.enabled)
+        if self.enabled and not status.get("refreshing"):
+            due = next_price_check(status, self.failures, dt.datetime.now(ZONE))
+            result["nextCheck"] = due.isoformat(timespec="seconds")
+        return result
+
+    def check(self, *, manual=False):
+        # Only the decision and worker start are serialized, never the network I/O.
+        with self.lock:
+            status = self.ledger.price_status()
+            if status.get("refreshing") or not (manual or self.enabled):
+                return status
+            now = dt.datetime.now(ZONE)
+            new_day = self.retry_day != now.date()
+            retry = status.get("state") in ("failed","partial")
+            if new_day or not retry or manual:
+                self.retry_day = now.date()
+                self.failures = 0
+            moment = time.monotonic()
+            discover = self.ledger.new_model_check.is_set() and moment - self.last_discovery >= 30
+            if not manual and not discover and next_price_check(status, self.failures, now) > now:
+                return status
+            if retry and not (new_day or manual or discover):
+                self.failures += 1
+            self.last_discovery = moment
+            return self.ledger.refresh_prices()
 
 
 def maintain(server,standalone,auto_prices):
-    last_scan = last_price = time.monotonic()
-    last_discovery = last_live = float("-inf")
-    failures = 0
-    retry_day = dt.datetime.now(ZONE).date()
+    last_scan = time.monotonic()
+    last_live = float("-inf")
     while not server.stopping.wait(1 if standalone else 5):
         moment = time.monotonic()
         if server.preparing_install.is_set():
@@ -297,24 +341,9 @@ def maintain(server,standalone,auto_prices):
         if moment - last_live >= 3 and server.ledger.flush_live():
             last_live = moment
         if auto_prices:
-            today = dt.datetime.now(ZONE).date()
-            if today != retry_day:
-                retry_day = today
-                failures = 0
-            status = server.ledger.price_status()
-            state = status.get("state") if isinstance(status, dict) else None
-            if state == "ok":
-                failures = 0
-            discover = (server.ledger.new_model_check.is_set()
-                        and not server.ledger.price_busy and moment-last_discovery >= 30)
-            check_interval = 60 if state in ("failed","partial") else 300
-            if discover or moment-last_price >= check_interval:
-                if discover or (not server.ledger.price_busy and needs_refresh(server.ledger, failures)):
-                    server.ledger.refresh_prices()
-                    last_discovery = moment
-                    if not discover and state in ("failed","partial"):
-                        failures += 1
-                last_price = moment
+            # Re-evaluate the wall clock on every existing tick. This also
+            # catches sleep/resume or a previous day's worker finishing late.
+            server.prices.check()
 
 
 def previous_instance(path):
@@ -387,6 +416,7 @@ def main():
         if use_default:
             migration.install_previous(BASE,args.data_dir)
         server.ledger = Ledger(args.data_dir)
+        server.prices = PriceSchedule(server.ledger, not args.no_price_refresh)
         server.flow = ProjectFlow(server.ledger)
         server.preferences = Preferences(args.data_dir)
         server.insights = Insights(server.ledger, server.preferences)
@@ -416,12 +446,11 @@ def main():
         server.ledger.request_scan(incremental=True)
         if not args.no_update_check:
             server.updates.check()
-        if not args.no_price_refresh and needs_refresh(server.ledger):
-            server.ledger.refresh_prices()
+        server.prices.check()
         try:
             if not args.no_browser:
                 server.desktop.show(tray=args.tray)
-                server.insights.start_antigravity(server.stopping)
+                server.insights.start_desktop_readers(server.stopping)
             threading.Thread(target=maintain,args=(server,not args.no_browser,not args.no_price_refresh),daemon=True).start()
             server.serve_forever(poll_interval=.3)
         except KeyboardInterrupt:

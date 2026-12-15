@@ -52,7 +52,7 @@ internal static class QuotaScreenshot
                     row.Sort((a,b)=>a.Words[0].BoundingRect.X.CompareTo(b.Words[0].BoundingRect.X));
                     foreach(var line in row) {
                         string s=Regex.Replace(line.Text.Normalize(NormalizationForm.FormKC),@"\s+","");
-                        if(s.Length<120 && Regex.IsMatch(s,@"^(?:Gemini|Claude|GPT|每周|每週|周限|5小时|五小时|5小時|weekly|5[- ]?hour|five[- ]?hour|resets?\s*in|剩余|remaining|left|不到|<1|[0-9]{1,3}(?:[.,][0-9]+)?(?:%|天|小时|小時|分钟|分鐘|d|h|m))", RegexOptions.IgnoreCase))
+                        if(s.Length<120 && Regex.IsMatch(s,@"^(?:Gemini|Claude|GPT|每周|每週|周限|5小时|五小时|5小時|五小時|weekly|5[- ]?hour|five[- ]?hour|resets?\s*in|refreshes?\s*in|剩余|剩餘|remaining|left|不到|几|<1|刷新|更新|[0-9]{1,3}(?:[.,][0-9]+)?(?:%|天|小时|小時|分钟|分鐘|秒|d|h|m))", RegexOptions.IgnoreCase))
                             text.AppendLine(s);
                     }
                     i=end;

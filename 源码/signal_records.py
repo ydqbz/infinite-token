@@ -33,20 +33,39 @@ def _reply_calls(text):
         return None
     if not text.endswith(_END):
         return ()
-    calls = {}
     try:
         replies = json.loads(text[len(_REPLY):-len(_END)])
-        if isinstance(replies, list):
-            for reply in replies:
-                if not isinstance(reply, dict):
-                    continue
-                key = json.loads(_string(reply.get("questionItemId")))
-                if (isinstance(key, list) and len(key) == 3 and key[0] in _ASK_TOOLS
-                        and _string(key[1]) and type(key[2]) is int):
-                    calls[key[1]] = None
     except (ValueError, RecursionError):
-        pass
+        return ()
+    if not isinstance(replies, list):
+        return ()
+    calls = {}
+    for reply in replies:
+        if not isinstance(reply, dict):
+            continue
+        key = reply.get("questionItemId")
+        if isinstance(key, str):
+            try:
+                key = json.loads(key)
+            except (ValueError, RecursionError):
+                continue
+        if (isinstance(key, list) and len(key) == 3 and key[0] in _ASK_TOOLS
+                and _string(key[1]) and type(key[2]) is int and key[2] >= 0):
+            calls[key[1]] = None
     return tuple(calls)
+
+
+def _answers(texts, *, explicit_only=False):
+    calls = {}
+    envelope = False
+    for text in texts:
+        ids = _reply_calls(text)
+        if ids is not None:
+            envelope = True
+            calls.update(dict.fromkeys(ids))
+    if envelope or explicit_only:
+        return [("answer", call) for call in calls]
+    return [("answer", "")] if any(texts) else []
 
 
 class SignalRecords:
@@ -128,6 +147,12 @@ class SignalRecords:
                 call = _string(p.get("call_id"))
                 if call:
                     return [("ask", call)]
+            if event == "message" and p.get("role") == "user" and isinstance(p.get("content"), list):
+                # Mirrored messages can include unrelated context or attachments.
+                # Only the structured reply may resolve a specific pending call.
+                return _answers([_string(part.get("text")) for part in p["content"]
+                                 if isinstance(part, dict) and part.get("type") in ("text", "input_text")],
+                                explicit_only=True)
             return []
         if event == "task_started":
             return [("start", "")]
@@ -150,11 +175,7 @@ class SignalRecords:
                      if isinstance(part, dict) and part.get("type") in ("text", "input_text")]
         else:
             return []
-        for text in texts:
-            calls = _reply_calls(text)
-            if calls is not None:
-                return [("answer", call) for call in calls]
-        return [("answer", "")] if any(texts) else []
+        return _answers(texts)
 
     def _claude(self, kind, data, msg):
         content = msg.get("content")

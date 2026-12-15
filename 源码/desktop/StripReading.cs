@@ -20,6 +20,9 @@ internal sealed class StripReading
     }
     public Activity activity = new Activity(), peerActivity = new Activity();
     public sealed class Period {
+        public bool stale { get; set; }
+        public bool aged { get; set; }
+        public bool missing { get; set; }
         public string period { get; set; }
         public string value { get; set; }
         public string reset { get; set; }
@@ -50,6 +53,7 @@ internal sealed class StripReading
     public string panel { get; set; }
     public string accent { get; set; }
     public string peerName { get; set; }
+    public string leftLabel = "", rightLabel = "";
     public string peerTokens { get; set; }
     public string peerCost { get; set; }
     public Period[] peerWindows { get; set; }
@@ -75,7 +79,7 @@ internal sealed class StripReading
     internal bool Valid() {
         if (activity == null || peerActivity == null || !activity.Valid() || !peerActivity.Valid()) return false;
         if (!MeterPalette.Valid(bg)||!MeterPalette.Valid(panel)||!MeterPalette.Valid(accent))return false;
-        foreach (string value in new[]{peerName,peerTokens,peerCost,peerPeriod,peerQuota,peerReset,peerFreshness,mainModel,peerModel})
+        foreach (string value in new[]{peerName,peerTokens,peerCost,peerPeriod,peerQuota,peerReset,peerFreshness,mainModel,peerModel,leftLabel,rightLabel})
             if(!Safe(value))return false;
         if (rateHistory == null || rateHistory.Length > 30 ||
             week == null || (week.Length != 0 && week.Length != 7) ||

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import antigravity_quota
+import codex_quota
 from ledger import ZONE
 
 TAIL_BYTES = 768 * 1024
@@ -170,6 +171,9 @@ class Insights:
         self._ag_state = "not-open" if antigravity_quota.app_paths() else "unavailable"
         self._ag_warning = ""
         self._ag_worker = None
+        self._codex_cache = ledger.directory / "codex-weekly.json"
+        self._codex_panel = codex_quota.read_cache(self._codex_cache, time.time())
+        self._codex_warning = ""
         self._habits = None
 
     def _manual_rows(self):
@@ -359,7 +363,7 @@ class Insights:
         except OSError:
             self._warning += "额度缓存未能写入。"
 
-    def start_antigravity(self, stop_event):
+    def start_desktop_readers(self, stop_event):
         """Launch from the desktop server only. Neither GET nor POST starts a local UI reader."""
         with self.lock:
             if self._ag_worker is not None:
@@ -367,6 +371,19 @@ class Insights:
             self._ag_worker = threading.Thread(target=antigravity_quota.watch, name="AntigravityUsage",
                                                args=(stop_event, self._ag_update), daemon=True)
             self._ag_worker.start()
+            threading.Thread(target=codex_quota.watch, name="CodexUsage",
+                             args=(stop_event, self._codex_update), daemon=True).start()
+
+    def _codex_update(self, row):
+        with self.lock:
+            if self._codex_panel and self._codex_panel["observedAt"] >= row["observedAt"]:
+                return
+            self._codex_panel = row
+            try:
+                codex_quota.write_cache(self._codex_cache, row)
+                self._codex_warning = ""
+            except OSError:
+                self._codex_warning = "Codex面板快照仅本次有效，缓存未写入。"
 
     def _ag_update(self, state, rows):
         with self.lock:
@@ -435,8 +452,9 @@ class Insights:
             except ValueError as exc:
                 warning += str(exc)
             ag_rows, ag_status = self._ag_records()
-            warning += self._ag_warning
-            records = [public_window(dict(r, origin="manual")) for r in self._manual] + self._observed + ag_rows
+            warning += self._ag_warning + self._codex_warning
+            measured = codex_quota.with_panel(self._observed, self._codex_panel, time.time())
+            records = [public_window(dict(r, origin="manual")) for r in self._manual] + measured + ag_rows
             try:
                 usage = self._ag_summary()
             except (OSError, sqlite3.Error):

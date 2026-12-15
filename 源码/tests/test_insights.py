@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import codex_quota
 from insights import Insights, quota_rows, tail_snapshot
 from ledger import Ledger
 from preferences import Preferences
@@ -29,6 +30,41 @@ class InsightsTests(unittest.TestCase):
         env = patch.dict(os.environ, CODEX_HOME=str(self.folder / "codex"))
         env.start()
         self.addCleanup(env.stop)
+
+    def test_codex_panel_and_log_follow_observation_time_not_last_check(self):
+        now = int(time.time())
+        old, = quota_rows("Codex", codex(now-39660, 45, now+4*86400))
+        old.update(rateSpan=300, ratePerSecond=.002)
+        other = dict(old, window="5小时额度")
+        self.insights._observed = [old, other]
+        self.insights._last_check = time.monotonic()
+        self.insights._checked_at = now
+        panel = codex_quota.parse_reading(b"100 10080\n", now-3)
+        self.insights._codex_update(panel)
+        self.insights._codex_update(codex_quota.parse_reading(b"55 5760", now-4))
+        result = self.insights.quotas()
+        self.assertEqual(result["windows"], [other, panel])
+        self.assertEqual(result["checked"], now)
+        self.assertEqual(panel["resetAt"], now-3+604800)
+        self.assertNotIn("ratePerSecond", panel)
+        self.assertEqual(Insights(self.ledger, self.prefs)._codex_panel, panel)
+        fresher, = quota_rows("Codex", codex(now-1, 1, now+604800))
+        self.insights._observed = [fresher, other]
+        self.assertEqual(self.insights.quotas()["windows"], [fresher, other])
+
+    def test_codex_meter_strict_values_and_no_invented_reset(self):
+        now = int(time.time())
+        empty = codex_quota.parse_reading(b"0 0", now)
+        self.assertIsNone(empty["resetAt"])
+        self.assertEqual(empty["remaining"], 0)
+        for raw in [b"101 1", b"-1 1", b"80 10081", b"100% 5", b"100 5\n50 1", b"plan 100"]:
+            with self.assertRaises(ValueError):
+                codex_quota.parse_reading(raw, now)
+        cache = self.folder / "codex-weekly.json"
+        for text in ["[]", "null", "[false,0,1]", "[100,0,NaN]", "[50,1,1]"]:
+            cache.write_text(text, encoding="utf-8")
+            self.assertIsNone(codex_quota.read_cache(cache, now))
+        self.assertEqual(codex_quota.with_panel([], empty, now+604801), [])
 
     def test_codex_uses_logged_window_and_handles_exhaustion(self):
         event = codex("2026-12-10T05:30:00Z", 100, 1797493288)

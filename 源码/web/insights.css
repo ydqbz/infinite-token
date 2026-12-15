@@ -82,6 +82,30 @@
 .si-primary {background:var(--accent);color:var(--accent-ink);border:1px solid var(--accent);padding:8px;border-radius:7px}
 .si-manual output {grid-column:1/-1;color:var(--accent-visible)}
 .si-panels,.si-settings {grid-template-columns:repeat(2,minmax(0,1fr))}
+[data-si-settings] {container-type:inline-size;min-width:0}
+.si-directory {
+  position:sticky;top:0;z-index:3;display:flex;flex-direction:row;align-items:center;
+  gap:4px;margin:0 0 15px;padding:8px 0;background:var(--bg);
+  border-bottom:1px solid var(--line);color:var(--bg-ink);
+}
+.si-directory span {font-size:13px;font-weight:600;padding:0 16px 0 2px;margin-right:8px;border-right:1px solid var(--line)}
+.si-directory button {
+  min-width:0;min-height:34px;padding:5px 12px;border:1px solid transparent;
+  font-size:13px;border-radius:7px;color:var(--bg-muted);background:transparent;
+}
+.si-directory button:hover {color:var(--bg-ink);background:color-mix(in srgb,var(--bg-ink) 6%,transparent)}
+.si-directory button[aria-current=location] {
+  color:var(--accent-visible);background:var(--panel);font-weight:600;
+  border-color:color-mix(in srgb,var(--accent) 46%,var(--line));
+}
+.si-directory button:focus-visible {outline:2px solid var(--brand-dot);outline-offset:1px}
+.si-settings :is([id],h2,button,select,input) {scroll-margin-top:var(--si-nav-gap,60px)}
+.si-settings [data-si-current]>h2,.si-settings [data-si-current]>.panel-header>h2 {color:var(--accent-visible)}
+@container (max-width:640px) {
+  .si-directory {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding-block:5px}
+  .si-directory span {display:none}
+  .si-directory button {padding:4px 2px;font-size:12px;min-height:30px}
+}
 .si-settings .si-preferences {grid-column:1/-1}.si-presets,.si-colors {margin-top:18px;flex-wrap:wrap}
 .si-presets button {display:inline-flex;align-items:center;gap:7px;background:var(--soft);border:1px solid var(--line);color:var(--ink);padding:5px 10px}
 .si-presets button[aria-pressed=true] {border-color:var(--accent-visible)}.si-presets button i {width:13px;height:13px;border-radius:50%}

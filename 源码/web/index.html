@@ -115,14 +115,14 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.1">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.2">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>悬浮窗运行提醒</dt><dd>图标发光表示正在运行或刚有用量，绿色对勾表示有对话完成，琥珀色感叹号表示等你回复。展开可查看“运行状态”。提示音默认关闭。</dd></div>
-      <div><dt>实时曲线与自定义布局</dt><dd>单工具和双工具切换时保持等宽。在“设置”的“桌面悬浮窗”里可预览左右内容，选择仅曲线、仅数字或同时显示。</dd></div>
-      <div><dt>Antigravity计量与额度</dt><dd>改进长会话的增量入账，支持更多Gemini型号。读取用量面板或导入截图时，可分别识别Gemini与Claude和GPT的额度池。</dd></div>
-      <div><dt>价格表按发布日期排列</dt><dd>新发布的模型排在前面，日期待核实的排在末尾。补充Google模型目录，官网核价遇到短暂故障后最快2分钟自动重试。</dd></div>
+      <div><dt>低额度提醒</dt><dd>剩余额度不高于10%时，悬浮窗图标内圈亮红光，外圈仍用主题色显示运行状态。阈值可调整或关闭。</dd></div>
+      <div><dt>提醒与声音</dt><dd>从设置顶部的目录跳转到“提醒与声音”，可为需要处理和对话完成分别选音、试听或静音。修复部分Codex对话回复后仍显示待回复的问题。</dd></div>
+      <div><dt>双工具悬浮窗</dt><dd>左右两侧可分别设置副标题和额度周期。总速率曲线用虚线连接缺失的采样区间。</dd></div>
+      <div><dt>额度与计价</dt><dd>改进Codex周额度同步和Antigravity授权提醒。每天首次启动、跨过北京时间零点或睡眠恢复后会自动检查是否需要核价，兼容Google新版价格表。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

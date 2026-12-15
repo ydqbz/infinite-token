@@ -164,6 +164,20 @@ class TestPublicCatalog(unittest.TestCase):
             updated, _ = pricing._refresh_company("Anthropic", [], TODAY)
         self.assertEqual(updated["claude-demo-8-2"]["threshold"], 200000)
 
+    def test_deepseek_flash_accepts_dated_builds_only_with_matching_product_and_full_rates(self):
+        rows = [r for r in pricing._seed() if r["company"] == "DeepSeek"]
+        table = deepseek_table().replace("deepseek-demo", "deepseek-flash<sup>(1)</sup>")
+        for version in ("DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1214"):
+            with self.subTest(version=version), patch("pricing._fetch", return_value=table.replace("DeepSeek-Demo-V1", version)):
+                rates, problem = pricing._refresh_company("DeepSeek", rows, TODAY)
+                self.assertFalse(problem)
+                self.assertEqual((rates["deepseek-flash"]["input"], rates["deepseek-flash"]["peak"]["output"]), (1, 8))
+        for version in ("DeepSeek-V4.1-Pro-1214", "DeepSeek-V4.1-Flash-1214-dev", "DeepSeek-V4.2-Flash-1214"):
+            with self.subTest(version=version), patch("pricing._fetch", return_value=table.replace("DeepSeek-Demo-V1", version)):
+                rates, problem = pricing._refresh_company("DeepSeek", rows, TODAY)
+                self.assertTrue(problem)
+                self.assertNotIn("deepseek-flash", rates)
+
     def test_deepseek_rejects_missing_or_misaligned_price_columns_and_changed_hours(self):
         for doc in [deepseek_table().replace("$16", "-"), deepseek_table().replace("10:00", "11:00"),
                     deepseek_table().replace("deepseek-other", "deepseek-demo"),

@@ -723,30 +723,72 @@ def _google_sections(text):
     sections = {}
     for chunk in re.split(r"(?m)^## ", text)[1:]:
         title, _, body = chunk.partition("\n")
-        match = re.fullmatch(r'Gemini [^{}\n]+\{% id="([^"]+)" %\}\s*', title)
-        if match and len(match[1]) <= 100 and _gemini_schema(match[1]):
-            sections.setdefault(match[1], []).append(body)
+        match = re.fullmatch(r'Gemini [^{}\n]+\{(?:% id="([^"]+)" %|#([^{}]+))\}\s*', title)
+        if match:
+            model = match[1] or match[2]
+            if len(model) <= 100 and _gemini_schema(model):
+                sections.setdefault(model, []).append(body)
     return sections
 
 
-def _google_paid_columns(section):
-    # Constrain extraction to a single Standard tab and its first table. Never
-    # borrow prices from free, batch, audio or storage cells.
-    _, standard = section.split('{% tab title="Standard" %}')
+def _google_legacy_rows(standard):
     standard = re.split(r"{% (?:/tab %}|tab title=)", standard, maxsplit=1)[0]
     table, end, _ = standard.partition("{% /table %}")
     header = r"\* Feature\s+\* Free Tier\s+\* Paid Tier, per 1M tokens in USD\s+---"
     if not end or not re.search(header, table):
         raise ValueError("官网计费单位变动")
-    groups = re.split(r"(?m)^ *---\s*$", table)
-    for key, prefix in (("input", "Input price"), ("output", "Output price"), ("cached", "Context caching price")):
-        group, = [g for g in groups if re.match(r"^\s*\* "+prefix+
-                  r"(?: *\((?:including thinking tokens|text(?:, (?:image|video|audio))*)\))? *\n", g)]
+    for group in re.split(r"(?m)^ *---\s*$", table)[1:]:
+        if not re.match(r"^\s*\* (?:Input|Output|Context caching) price\b", group):
+            continue
         columns = re.split(r"(?m)^ *\* ", group.strip())
         if len(columns) != 4:
             raise ValueError("Google价目列数变动")
+        yield columns[1].strip(), columns[3]
+
+
+def _google_html_rows(standard):
+    # The newer Markdown export uses HTML tables, including th in the first
+    # data row. Keep column boundaries intact even when a cell is empty.
+    table, end, _ = standard.strip().partition("</table>")
+    parts = re.fullmatch(r"<table>\s*<thead>(.*?)</thead>\s*<tbody>(.*?)</tbody>\s*", table, re.S)
+    if not end or not parts or "<table" in table[7:]:
+        raise ValueError("Google标准计价表结构变动")
+
+    def rows(block):
+        remaining = block.strip()
+        while remaining:
+            row, close, remaining = remaining.partition("</tr>")
+            if not close or not row.startswith("<tr>"):
+                raise ValueError("Google价目行变动")
+            cells = []
+            content = row[4:].strip()
+            for _ in range(3):
+                cell = re.match(r"<(th|td)>(.*?)</\1>", content, re.S)
+                if not cell or re.search(r"</?[a-zA-Z]", cell[2]):
+                    raise ValueError("Google价目列变动")
+                cells.append(unescape(cell[2].strip()))
+                content = content[cell.end():].strip()
+            if content:
+                raise ValueError("Google价目列数变动")
+            yield cells
+            remaining = remaining.strip()
+
+    header, = rows(parts[1])
+    if header != ["Feature", "Free Tier", "Paid Tier, per 1M tokens in USD"]:
+        raise ValueError("官网计费单位变动")
+    for feature, _, paid in rows(parts[2]):
+        yield feature, paid
+
+
+def _google_paid_columns(section):
+    # Require exactly one Standard tab. Never scan forward into a Batch table.
+    _, marker, standard = re.split(r'(?m)(\{% tab title="Standard" %\}|^Standard[ \t]*\r?$)', section)
+    rows = list(_google_legacy_rows(standard) if marker.startswith("{") else _google_html_rows(standard))
+    for key, prefix in (("input", "Input price"), ("output", "Output price"), ("cached", "Context caching price")):
+        column, = [value for feature, value in rows if re.fullmatch(prefix +
+                   r"(?: *\((?:including thinking tokens|text(?:, (?:image|video|audio))*)\))?", feature)]
         paid = []
-        for line in columns[-1].splitlines():
+        for line in column.splitlines():
             line = line.strip()
             if not line or re.fullmatch(r"\$\d+(?:\.\d+)? \(audio\)", line):
                 continue
@@ -817,7 +859,7 @@ def _discover_google(document, known, day):
             continue
         try:
             section, = bodies
-            intro = section.split("{% tab ", 1)[0]
+            intro = re.split(r"(?m)\{% tab |^Standard[ \t]*\r?$", section, maxsplit=1)[0]
             # A section anchor is not necessarily the model ID. Verify the
             # exact code-formatted model link in the same section.
             links = re.findall(r"\[\x60([a-z0-9.-]+)\x60\]\(/docs/models/([^)]+)\)", intro)
@@ -854,7 +896,10 @@ def _deepseek_table(text):
 def _deepseek(text, row):
     rows, models, versions = _deepseek_table(text)
     column = models.index(row["model"])
-    if row["model"] == "deepseek-flash" and versions[column] != "DeepSeek-V4.1-Flash-1017":
+    # The stable API ID can receive a new dated build (1017, 1214, ...).
+    # Keep the generation, product, exact table column and peak rule strict.
+    if row["model"] == "deepseek-flash" and not re.fullmatch(
+            r"DeepSeek-V4\.1-Flash-[0-9]{4}", versions[column]):
         raise ValueError("DeepSeek Flash版本变动")
     off,peak = {},{}
     for label,key in [("1M INPUT TOKENS(CACHE HIT)","cached"),("1M INPUT TOKENS(CACHE MISS)","input"),("1M OUTPUT TOKENS","output")]:

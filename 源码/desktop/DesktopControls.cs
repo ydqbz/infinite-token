@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -19,10 +20,15 @@ internal sealed partial class LedgerWindow
         public bool closeToTray = true, floating = false, hotkeys = false;
         public bool pinned = true, compact = true, snap = true;
         public bool signals = true, signalMotion = true, signalSound = false;
+        public string askTone = "system", doneTone = "system";
+        public int lowQuota = 10;
         public bool locked = false;
         public int opacity = 96, scale = 100;
         public string tool = "auto", peer = "auto", first = "quota", last = "smart", face = "auto";
         public string dualLeft = "quota", dualRight = "quota";
+        public string dualLeftPeriod = "auto", dualRightPeriod = "auto";
+        public string dualLeftCaption = "auto", dualRightCaption = "auto";
+        public string dualLeftText = "", dualRightText = "";
         public string singleRate = "both", dualRate = "both";
         public string preset;
         public int? x = null, y = null;
@@ -31,8 +37,11 @@ internal sealed partial class LedgerWindow
     private static readonly string[] Tools = { "auto","Codex","Claude Code","Antigravity","TRAE CN" };
     private static readonly string[] Metrics = { "quota","second","reset","tokens","cost","rate" };
     private static readonly string[] ToolMetrics = { "quota","second","reset","tokens","cost" };
+    private static readonly string[] PeriodModes = { "auto","week","five" };
+    private static readonly string[] CaptionModes = { "auto","reset","status","name","custom" };
     private static readonly string[] RateModes = { "both","curve","number" };
     private static readonly string[] Faces = { "light","dark","auto" };
+    private static readonly int[] LowQuotaLevels = { 0, 5, 10, 15, 20 };
 
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8192, RecursionLimit = 5 };
     private readonly MeterMenu menu = new MeterMenu(), sources = new MeterMenu();
@@ -61,6 +70,23 @@ internal sealed partial class LedgerWindow
         "top-left", "top", "top-right", "left", "right", "bottom-left", "bottom", "bottom-right"
     };
 
+    // The editor limits each side to six Unicode code points, not UTF-16 units.
+    // Empty text clears the custom label. Null denotes an invalid value.
+    private static string CaptionText(string text)
+    {
+        if (text == null || Regex.IsMatch(text, @"[\p{Cc}\p{Zl}\p{Zp}]")) return null;
+        text = text.Trim();
+        int count = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            var category = CharUnicodeInfo.GetUnicodeCategory(text, i);
+            if (category == UnicodeCategory.Format || category == UnicodeCategory.Surrogate || ++count > 6)
+                return null;
+            if (Char.IsHighSurrogate(text[i])) i++;
+        }
+        return text;
+    }
+
     private Options ReadOptions()
     {
         try
@@ -78,9 +104,18 @@ internal sealed partial class LedgerWindow
                     if (Array.IndexOf(Metrics, data.last) < 0 || data.first == data.last) data.last = "smart";
                     if (Array.IndexOf(ToolMetrics, data.dualLeft) < 0) data.dualLeft = "quota";
                     if (Array.IndexOf(ToolMetrics, data.dualRight) < 0) data.dualRight = "quota";
+                    if (Array.IndexOf(PeriodModes, data.dualLeftPeriod) < 0) data.dualLeftPeriod = "auto";
+                    if (Array.IndexOf(PeriodModes, data.dualRightPeriod) < 0) data.dualRightPeriod = "auto";
+                    if (Array.IndexOf(CaptionModes, data.dualLeftCaption) < 0) data.dualLeftCaption = "auto";
+                    if (Array.IndexOf(CaptionModes, data.dualRightCaption) < 0) data.dualRightCaption = "auto";
+                    data.dualLeftText = CaptionText(data.dualLeftText) ?? "";
+                    data.dualRightText = CaptionText(data.dualRightText) ?? "";
                     if (Array.IndexOf(RateModes, data.singleRate) < 0) data.singleRate = "both";
                     if (Array.IndexOf(RateModes, data.dualRate) < 0) data.dualRate = "both";
                     if (Array.IndexOf(Faces, data.face) < 0) data.face = "auto";
+                    if (!SignalTone.Valid(data.askTone)) data.askTone = "system";
+                    if (!SignalTone.Valid(data.doneTone)) data.doneTone = "system";
+                    if (Array.IndexOf(LowQuotaLevels, data.lowQuota) < 0) data.lowQuota = 10;
                     if (data.peer != "none" && (Array.IndexOf(Tools,data.peer)<0 || data.peer == data.tool))
                         data.peer = "auto";
                     if (Array.IndexOf(Presets, data.preset) < 0)
@@ -97,12 +132,26 @@ internal sealed partial class LedgerWindow
     {
         try
         {
-            string temp = preferencesPath + ".tmp";
-            File.WriteAllText(temp, json.Serialize(options));
-            if (File.Exists(preferencesPath)) File.Replace(temp, preferencesPath, null);
-            else File.Move(temp, preferencesPath);
+            string data = json.Serialize(options);
+            try { WriteOptions(data); }
+            catch (IOException e)
+            {
+                // A Windows reader can briefly hold either file across rapid
+                // changes. Retry sharing/lock violations once, still atomically.
+                if (e.HResult != unchecked((int)0x80070020) && e.HResult != unchecked((int)0x80070021)) throw;
+                Threading.Thread.Sleep(25);
+                WriteOptions(data);
+            }
         }
         catch (Exception) { Tell("桌面设置只在本次生效，请检查账本目录是否可写。"); }
+    }
+
+    private void WriteOptions(string data)
+    {
+        string temp = preferencesPath + ".tmp";
+        File.WriteAllText(temp, data);
+        if (File.Exists(preferencesPath)) File.Replace(temp, preferencesPath, null);
+        else File.Move(temp, preferencesPath);
     }
 
     private bool ReadStartup()
@@ -275,6 +324,9 @@ internal sealed partial class LedgerWindow
         meter.signals = options.signals;
         meter.signalMotion = options.signalMotion;
         meter.signalSound = options.signalSound;
+        meter.askTone = options.askTone;
+        meter.doneTone = options.doneTone;
+        meter.lowQuota = options.lowQuota;
         meter.Configure(options.pinned, options.opacity, options.compact, reducedMotion, options.snap,
             options.locked, options.scale, options.first, options.last, options.singleRate,
             options.dualLeft, options.dualRight, options.dualRate);
@@ -414,13 +466,18 @@ internal sealed partial class LedgerWindow
             case "import-quota": BeginInvoke(new Action(PickQuotaImage)); return;
             case "toggle": SetFloating(!options.floating); return;
             case "boost": ToggleBoost(); return;
+            // Audition is explicit. Never change the master switch, create a
+            // meter, or mark a notification as received for a preview.
+            case "previewTone:ask": SignalTone.Play(options.askTone, true, true); return;
+            case "previewTone:done": SignalTone.Play(options.doneTone, false, true); return;
             case "position":
                 options.x = options.y = null;
                 options.preset = "top-right";
                 if (options.floating) PlaceMeter();
                 SaveOptions(); SendState(true); return;
         }
-        string[] fields = command.Split(':');
+        // Only the first colon separates a command from its value.
+        string[] fields = command.Split(new[] { ':' }, 2);
         if (fields.Length != 2) return;
         if (fields[0] == "preset")
         {
@@ -440,6 +497,17 @@ internal sealed partial class LedgerWindow
         }
         else if (fields[0] == "face" && Array.IndexOf(Faces, fields[1]) >= 0)
             options.face = fields[1];
+        else if (fields[0] == "askTone" && SignalTone.Valid(fields[1]))
+            options.askTone = fields[1];
+        else if (fields[0] == "doneTone" && SignalTone.Valid(fields[1]))
+            options.doneTone = fields[1];
+        else if (fields[0] == "lowQuota")
+        {
+            int value;
+            if (!Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out value) ||
+                Array.IndexOf(LowQuotaLevels, value) < 0) return;
+            options.lowQuota = value;
+        }
         else if (fields[0] == "first" && Array.IndexOf(Metrics, fields[1]) >= 0)
         {
             options.first = fields[1];
@@ -452,6 +520,21 @@ internal sealed partial class LedgerWindow
             options.dualLeft = fields[1];
         else if (fields[0] == "dualRight" && Array.IndexOf(ToolMetrics, fields[1]) >= 0)
             options.dualRight = fields[1];
+        else if (fields[0] == "dualLeftPeriod" && Array.IndexOf(PeriodModes, fields[1]) >= 0)
+            options.dualLeftPeriod = fields[1];
+        else if (fields[0] == "dualRightPeriod" && Array.IndexOf(PeriodModes, fields[1]) >= 0)
+            options.dualRightPeriod = fields[1];
+        else if (fields[0] == "dualLeftCaption" && Array.IndexOf(CaptionModes, fields[1]) >= 0)
+            options.dualLeftCaption = fields[1];
+        else if (fields[0] == "dualRightCaption" && Array.IndexOf(CaptionModes, fields[1]) >= 0)
+            options.dualRightCaption = fields[1];
+        else if (fields[0] == "dualLeftText" || fields[0] == "dualRightText")
+        {
+            string text = CaptionText(fields[1]);
+            if (text == null) return;
+            if (fields[0] == "dualLeftText") options.dualLeftText = text;
+            else options.dualRightText = text;
+        }
         else if (fields[0] == "singleRate" && Array.IndexOf(RateModes, fields[1]) >= 0)
             options.singleRate = fields[1];
         else if (fields[0] == "dualRate" && Array.IndexOf(RateModes, fields[1]) >= 0)

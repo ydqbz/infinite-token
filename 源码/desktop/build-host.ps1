@@ -35,3 +35,5 @@ if ($LASTEXITCODE -ne 0) { throw '桌面窗口编译失败' }
 if ($LASTEXITCODE -ne 0) { throw '更新程序编译失败' }
 & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Antigravity.exe')" "/lib:$(Join-Path (Split-Path -Parent $compiler) 'WPF')" /reference:WindowsBase.dll /reference:UIAutomationClient.dll /reference:UIAutomationTypes.dll (Join-Path $PSScriptRoot 'AntigravityUsage.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Antigravity用量读取组件编译失败' }
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Codex.exe')" "/lib:$(Join-Path (Split-Path -Parent $compiler) 'WPF')" /reference:WindowsBase.dll /reference:UIAutomationClient.dll /reference:UIAutomationTypes.dll (Join-Path $PSScriptRoot 'CodexUsage.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Codex额度读取组件编译失败' }

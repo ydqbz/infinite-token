@@ -2,18 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Media;
+using System.Threading;
 
 internal sealed partial class FloatingMeter
 {
     internal bool signals = true, signalMotion = true, signalSound = false;
+    internal string askTone = "system", doneTone = "system";
+    internal int lowQuota = 10;
     private bool signalTab;
     // The same alert can arrive in several consecutive samples, or switch sides.
     private readonly Dictionary<string,long> receivedSignals = new Dictionary<string,long>();
     private readonly Dictionary<string,long> flashedAt = new Dictionary<string,long>();
-    internal Action<bool> PlaySignal = question => {
-        (question ? SystemSounds.Exclamation : SystemSounds.Asterisk).Play();
-    };
+    internal Action<bool> PlaySignal { get; set; }
 
     private bool FreshSignal(string source, string kind, string id, long now)
     {
@@ -38,9 +40,14 @@ internal sealed partial class FloatingMeter
             done |= a.completed > 0 && FreshSignal(source, ":d", a.doneId, now);
             if (signals && a.details.Length > 0) AccessibleName += "，" + source + " " + String.Join("，",a.details);
         }
-        // One sound per update. A question takes precedence over a completion.
+        // Dedupe even muted events, then prioritize the audible question.
+        ask = ask && askTone != "silent";
+        done = done && doneTone != "silent";
         if (Visible && signals && signalSound && (ask || done)) {
-            try { PlaySignal(ask); }
+            try {
+                if (PlaySignal != null) PlaySignal(ask);
+                else SignalTone.Play(ask ? askTone : doneTone, ask);
+            }
             catch (InvalidOperationException) { } // Missing system sound device.
         }
     }
@@ -136,5 +143,104 @@ internal sealed partial class FloatingMeter
             }
         }
         if (row == 0) CenterLabel(g,"暂无活动中的对话",actionFont,Muted,18,118,W-36);
+    }
+}
+
+// Preview and live alerts share a single output. No timers, files, or audio
+// resources are needed while idle. At most one further alert can be queued.
+internal static class SignalTone
+{
+    private static readonly object gate = new object();
+    private static readonly Dictionary<string,byte[]> clips = new Dictionary<string,byte[]>();
+    private static Action next;
+    private static bool busy, nextPreview;
+
+    internal static bool Valid(string tone)
+    {
+        return tone == "system" || tone == "chime" || tone == "wood" ||
+               tone == "drop" || tone == "bell" || tone == "silent";
+    }
+
+    internal static void Play(string tone, bool ask, bool preview = false)
+    {
+        if (tone == "silent" || !Valid(tone)) return;
+        lock (gate) {
+            if (preview && next != null && !nextPreview) return;
+            next = () => Output(tone,ask);
+            nextPreview = preview;
+            if (!busy) busy = ThreadPool.QueueUserWorkItem(Drain);
+        }
+    }
+
+    private static void Drain(object state)
+    {
+        for (;;) {
+            Action play;
+            lock (gate) {
+                play = next;
+                if (play == null) { busy = false; return; }
+                next = null;
+            }
+            try { play(); }
+            catch (InvalidOperationException) { } // No playback device.
+            catch (TimeoutException) { }
+            catch (IOException) { }
+        }
+    }
+
+    private static void Output(string tone, bool ask)
+    {
+        if (tone == "system") {
+            (ask ? SystemSounds.Exclamation : SystemSounds.Asterisk).Play();
+            return;
+        }
+        // Only the output worker accesses these four short, immutable clips.
+        byte[] clip;
+        if (!clips.TryGetValue(tone,out clip)) clips[tone] = clip = Wave(tone);
+        using (var stream = new MemoryStream(clip,false))
+        using (var player = new SoundPlayer(stream))
+            player.PlaySync();
+    }
+
+    private static double Note(double t, double hz, double decay)
+    {
+        return t <= 0 ? 0 : Math.Sin(2*Math.PI*hz*t)*Math.Exp(-decay*t)*Math.Min(1,t/.007);
+    }
+
+    // Mono 16-bit PCM. Each note has a soft attack and the last 30 ms taper
+    // to digital silence, including the end of the overlapping two-note chime.
+    private static byte[] Wave(string tone)
+    {
+        const int rate = 24000;
+        int count = rate * (tone=="wood"?240:tone=="drop"?340:tone=="chime"?460:600) / 1000;
+        using (var stream = new MemoryStream(44+count*2))
+        using (var writer = new BinaryWriter(stream)) {
+            writer.Write("RIFF".ToCharArray()); writer.Write(36+count*2);
+            writer.Write("WAVEfmt ".ToCharArray()); writer.Write(16);
+            writer.Write((short)1); writer.Write((short)1);
+            writer.Write(rate); writer.Write(rate*2); writer.Write((short)2); writer.Write((short)16);
+            writer.Write("data".ToCharArray()); writer.Write(count*2);
+            for (int i = 0; i < count; i++) {
+                double t = (double)i/rate, signal;
+                switch (tone) {
+                    case "chime":
+                        signal = .72*Note(t,587.33,13) + .72*Note(t-.125,880,12);
+                        break;
+                    case "wood":
+                        signal = 1.28*Note(t,493.88,24) + .44*Note(t,1358,54);
+                        break;
+                    case "drop":
+                        double phase = 1046.5*t - 27*(1-Math.Exp(-18*t));
+                        signal = Math.Sin(2*Math.PI*phase)*Math.Min(1,t/.009)*Math.Exp(-15*t);
+                        break;
+                    default: // Bell with slowly fading, inharmonic partials.
+                        signal = .58*Note(t,880,6) + .24*Note(t,1367,10) + .12*Note(t,2115,16);
+                        break;
+                }
+                double fade = Math.Min(1,(count-1-i)/(.030*rate));
+                writer.Write((short)(9200*signal*fade));
+            }
+            return stream.ToArray();
+        }
     }
 }

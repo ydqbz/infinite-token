@@ -138,3 +138,33 @@ class PanelTests(unittest.TestCase):
             cache = Path(temp) / "panel.json"
             ag.write_cache(cache, rows)
             self.assertEqual(ag.read_cache(cache, 2005), rows)
+
+    def test_spaced_patched_chinese_and_fast_watch_polling(self):
+        shot = ("使用量\nGemini 模型\n每周限额 80% 剩余\n5 天 15 小时 后重置\n"
+                "5 小时限额 89% 剩余\n4 小时 8 分钟 后重置")
+        rows = ag.parse_panel(shot, 5000, "ag-app")
+        self.assertEqual([(r["window"], r["remaining"], r["resetAt"]) for r in rows], [
+            ("Gemini · 7天额度", 80.0, 5000 + (5 * 24 + 15) * 3600),
+            ("Gemini · 5小时额度", 89.0, 5000 + (4 * 60 + 8) * 60),
+        ])
+        patched = ("使用量\nGemini 模型\n每周限制 80% 剩余每周限制\n不到 1 分钟后刷新\n"
+                   "5 小时限额 89% 剩余五小时限制\n几秒后刷新\n"
+                   "Claude 和 GPT 模型\n每週限額 75% 剩餘\n3 天后更新\n5 小時限制 90% 剩餘\n1 小時後重設")
+        patched_rows = ag.parse_panel(patched, 2000, "ag-app")
+        self.assertEqual([(r["window"], r["remaining"], r["resetAt"]) for r in patched_rows], [
+            ("Gemini · 7天额度", 80.0, 2060),
+            ("Gemini · 5小时额度", 89.0, 2060),
+            ("Claude与GPT · 7天额度", 75.0, 2000 + 3 * 86400),
+            ("Claude与GPT · 5小时额度", 90.0, 2000 + 3600),
+        ])
+        path = Path(__file__)
+        with patch.object(ag, "app_paths", return_value={path}), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(ag, "_foreground", return_value=(99, path)), \
+                patch.object(ag, "_check_google", return_value=True), \
+                patch.object(ag, "_probe", return_value=rows):
+            stop, update = Mock(), Mock()
+            stop.is_set.return_value = False
+            stop.wait.side_effect = [False, True]
+            ag.watch(stop, update)
+            self.assertEqual(stop.wait.call_args_list[-1].args[0], 2)

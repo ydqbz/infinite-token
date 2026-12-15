@@ -62,18 +62,59 @@ internal sealed partial class FloatingMeter
             n.ToString(boost ? "0.00" : "0.##", CultureInfo.InvariantCulture) + "%";
     }
 
+    private int GaugeIndex(bool peer)
+    {
+        return (Dual ? (peer ? dualRight : dualLeft) : primary) == "second" ? 1 : 0;
+    }
+
+    private bool LowBalance(bool peer)
+    {
+        // Use the selected snapshot itself, never an intermediate tween frame.
+        var rows = peer ? Summary.peerWindows : Summary.windows;
+        int index = GaugeIndex(peer);
+        if (lowQuota <= 0 || index >= rows.Length) return false;
+        var row = rows[index];
+        if (row.missing || row.stale || row.aged || !row.value.EndsWith("%",StringComparison.Ordinal)) return false;
+        double amount = Number(row.value);
+        return amount >= 0 && amount <= lowQuota;
+    }
+
+    private void DrawLowQuotaInside(Graphics g,double value)
+    {
+        // The activity halo owns radii 16–18. Fade the warning inward before
+        // drawing the logo; neither the running pulse nor the icon is tinted.
+        Color red = Palette.Panel.GetBrightness() > .55f
+            ? Color.FromArgb(204,37,55) : Color.FromArgb(255,96,106);
+        using (var pen = new Pen(red,1.5f)) {
+            for (int r=10;r<=13;r++) {
+                pen.Color=Color.FromArgb((r-9)*(r-9)*7,red);
+                g.DrawEllipse(pen,26-r,23-r,2*r,2*r);
+            }
+            pen.Color=Color.FromArgb(178,red);
+            g.DrawEllipse(pen,12.5f,9.5f,27,27);
+            if (value > 0) {
+                pen.Width=2.2f;
+                pen.Color=red;
+                pen.StartCap=pen.EndCap=LineCap.Round;
+                g.DrawArc(pen,12.5f,9.5f,27,27,-90,(float)Math.Min(value*3.6,360));
+            }
+        }
+    }
+
     private void Mark(Graphics g,bool peer)
     {
         string source = peer ? Summary.peerName : Summary.sourceName;
         string name = source=="Codex" ? "codex" : source=="Antigravity" ? "antigravity" :
                       source=="Claude Code" ? "claude" : source=="TRAE CN" ? "trae" : "";
         string metric=peer?dualRight:dualLeft;
-        int index=Dual && metric=="second"?1:0;
+        int index=GaugeIndex(peer);
         string percent=peer?PeerPercent(index):Percent(index);
         double value=Number(percent);
         // Keep both the glow and the badge inside the tool's 45px hit area.
         if (Dual) g.TranslateTransform(-2,0);
         if (signals) DrawSignalHalo(g,peer);
+        if (LowBalance(peer)) DrawLowQuotaInside(g,value);
+        else
         using (Pen baseLine = new Pen(Track,1.6f))
         using (Pen gauge = new Pen(Highlight,1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
@@ -149,10 +190,21 @@ internal sealed partial class FloatingMeter
             if (name=="Antigravity" && period.Contains("Gemini")) name="Gemini";
             if (name=="Antigravity" && period.Contains("Claude")) name="Claude/GPT";
         }
-        Font font=text.Length>8||metric=="reset"?metricFont:valueFont;
-        Label(g,text,font,text=="—"?Muted:Ink,44,font==metricFont?5:3,70);
-        string separator=name.Length>7?" ":" · ";
-        Label(g,name+separator+caption,smallFont,Muted,44,23,70);
+        string label=peer?Summary.rightLabel:Summary.leftLabel;
+        // Preserve the age warning even if a custom caption replaces it.
+        bool old=false;
+        if (row!=null && metric!="tokens" && metric!="cost") {
+            if (row.missing) text="暂无";
+            else if (row.stale) {
+                caption="旧值";
+                old=label!="" && !label.EndsWith("旧值",StringComparison.Ordinal);
+                if (old) text="旧 "+text;
+            }
+        }
+        Font font=old||text.Length>8||metric=="reset"?metricFont:valueFont;
+        Label(g,text,font,text=="—"||text=="暂无"?Muted:Ink,44,font==metricFont?5:3,70);
+        if (label=="") label=name+(name.Length>7?" ":" · ")+caption;
+        Label(g,label,smallFont,Muted,44,23,70);
     }
 
     private static string PeriodCaption(string raw)
@@ -193,7 +245,8 @@ internal sealed partial class FloatingMeter
             CenterLabel(g,"等待采样",smallFont,Muted,x,14,width);
             return;
         }
-        // Inactive, sampled seconds stay flat. Missing seconds get no stroke.
+        // Only a bounded gap gets a dashed bridge. Never extend a missing
+        // head/tail, fill the gap, or manufacture a sample at zero.
         Color lineColor = peak == 0 ? Color.FromArgb(140,Highlight) : Highlight;
         using (var stroke = new Pen(lineColor,peak==0 ? 1.1f : 1.75f) {
             StartCap=LineCap.Round, EndCap=LineCap.Round, LineJoin=LineJoin.Round })
@@ -204,6 +257,7 @@ internal sealed partial class FloatingMeter
         using (var line = new GraphicsPath())
         {
             float first=0, last=0, prevY=0, tangent=0;
+            bool havePoint = false;
             for (int i=start; i<data.Length; i++)
             {
                 if (!data[i].HasValue) continue;
@@ -211,6 +265,11 @@ internal sealed partial class FloatingMeter
                 float py = peak==0 ? Header/2f : bottom - (float)(data[i].Value / peak) * height;
                 bool more = i+1 < data.Length && data[i+1].HasValue;
                 if (i == start || !data[i-1].HasValue) {
+                    if (havePoint) {
+                        using (var bridge = new Pen(Color.FromArgb(Math.Min((int)lineColor.A,230), lineColor), 1.4f) {
+                            DashPattern = new float[] { 2.1f, 1.35f } })
+                            g.DrawLine(bridge,last,prevY,px,py);
+                    }
                     first = px;
                     tangent = 0;
                 } else {
@@ -219,6 +278,7 @@ internal sealed partial class FloatingMeter
                     line.AddBezier(last,prevY,last+step/3,prevY+tangent/3,px-step/3,py-end/3,px,py);
                     tangent = end;
                 }
+                havePoint = true;
                 prevY = py;
                 last = px;
                 if (more) continue;
@@ -287,6 +347,8 @@ internal sealed partial class FloatingMeter
                 if (!emphasis) value=window==null?"暂无":"待同步";
                 break;
         }
+        if (window!=null && window.stale && (key=="quota" || key=="second" || key=="shared" || key=="reset"))
+            caption=key=="reset"?"距重置 · 旧值":PeriodCaption(window.period)+"旧值";
         if (compactLine) {
             Label(g,caption.Length==0?value:caption+" "+value,smallFont,Muted,x,23,width);
             return;
@@ -410,7 +472,7 @@ internal sealed partial class FloatingMeter
         string value=Percent(i);
         double n=Number(value);
         bool missing=Double.IsNaN(n);
-        string text=PeriodCaption(item.period)+"剩余";
+        string text=PeriodCaption(item.period)+(item.stale?"上次记录":"剩余");
         Label(g,text,actionFont,Ink,18,top,106);
         RightLabel(g,missing?"待同步":value,metricFont,missing?Muted:Highlight,W-18,top,85);
         if(!missing && item.reset!="")RightLabel(g,item.reset,smallFont,Muted,W-108,top+1,126);
@@ -438,8 +500,8 @@ internal sealed partial class FloatingMeter
             string value = second ? PeerPercent(i) : Percent(i);
             bool missing=value=="—";
             float top=91+i*54;
-            Label(g,PeriodCaption(period),actionFont,Ink,x,top,59);
-            RightLabel(g,missing?"待同步":value,metricFont,missing?Muted:Highlight,x+width,top-1,87);
+            Label(g,row!=null && row.stale?"上次记录":PeriodCaption(period),actionFont,Ink,x,top,59);
+            RightLabel(g,missing?(row!=null && row.missing?"暂无":"待同步"):value,metricFont,missing?Muted:Highlight,x+width,top-1,87);
             if (!missing)
             {
                 Box(g,Track,x,top+20,width,3,1.5f);

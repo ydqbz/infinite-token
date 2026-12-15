@@ -45,11 +45,23 @@ class ActivitySignals:
         # record appended after the initial offset was captured.
         if not isinstance(session, str) or not session or not stamp:
             return
+        key = source, session
+        chat = self.chats.get(key)
+        if source == "Codex" and kind == "answer" and call:
+            # The response_item and UserMessage mirrors can be delayed past a
+            # usage or terminal record. Resolve an existing question exactly
+            # once, even outside the fresh-notification window. Do not turn a
+            # replay into activity, or reopen a completed/aborted turn.
+            pending = chat.pending.get(call) if chat is not None else None
+            if not pending or not pending[0] <= stamp <= self.now + 1:
+                return
+            del chat.pending[call]
+            if not chat.pending and not chat.terminal and stamp >= self.now - 15:
+                chat.active_until = max(chat.active_until, stamp + _ACTIVE)
+            return
         # A copied log or an old append after wake is not a new desktop event.
         if not max(int(self.started*1000)/1000, self.now - 15) <= stamp <= self.now + 1:
             return
-        key = source, session
-        chat = self.chats.get(key)
         if chat is not None and stamp < chat.stamp:
             return
         if kind in ("ask", "done", "start", "cancel"):
@@ -74,7 +86,12 @@ class ActivitySignals:
         if isinstance(model, str) and re.fullmatch(r"[\w .()+-]{1,100}", model):
             chat.model = model[:24]
         if kind == "answer":
-            if call:
+            if source == "Codex" and len(chat.pending) != 1:
+                # Plain input cannot tell us which parallel prompt was answered.
+                return
+            if call or source == "Antigravity":
+                # A regular AskQuestion has the empty key. Its answer must not
+                # dismiss an unrelated permission request from a parallel tool.
                 chat.pending.pop(call, None)
             else:
                 chat.pending.clear()
@@ -91,6 +108,9 @@ class ActivitySignals:
             elif not chat.pending and not chat.done:
                 chat.done = (stamp, self._new_id())
         elif kind == "ask":
+            if source == "Antigravity":
+                chat.terminal = False
+                chat.structured = True
             if len(chat.pending) < 16:
                 chat.pending[call] = (stamp, self._new_id())
             chat.active_until = 0
@@ -124,10 +144,11 @@ class ActivitySignals:
         groups = {}
         for key, chat in list(self.chats.items()):
             source = key[0]
+            for call, (asked, _) in tuple(chat.pending.items()):
+                if self.now - asked > 86400:
+                    del chat.pending[call]
             if chat.pending:
                 stamp, alert = max(chat.pending.values())
-                if self.now - stamp > 86400:
-                    chat.pending.clear()
             if chat.done and self.now - chat.done[0] >= _DONE:
                 chat.done = None
             if not chat.pending and not chat.done and chat.active_until <= self.now:
@@ -139,6 +160,8 @@ class ActivitySignals:
                 group["running"] += 1
             if chat.pending:
                 rank, label = 0, "待回复"
+                if source == "Antigravity" and any(k.startswith("approval:") for k in chat.pending):
+                    label = "待授权"
                 group["waiting"] += 1
                 if self.now - stamp < _FRESH:
                     group["askId"] = alert

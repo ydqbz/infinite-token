@@ -247,6 +247,39 @@ test("activity follows the selected tools even before token arrival",async()=>{
   assert.equal(pair({tool:"Codex",peer:"none"}).peerActivity.askId,undefined);
 });
 
+test("dual captions follow selected periods and live statuses without altering the single layout",async()=>{
+  const signals={Codex:{running:1},Antigravity:{waiting:1,running:1,details:["待授权  ·  10:20:30"]}};
+  const pair=await desktop([provider,weekly,hourly],[],signals);
+  const opts={tool:"Codex",peer:"Antigravity",dualLeftPeriod:"five",dualRightPeriod:"week"};
+  let data=pair(opts);
+  assert.equal(data.quota,"—");
+  assert.equal(data.windows[0].missing,true);
+  assert.equal(data.windows[1].value,"1.00%");
+  assert.equal(data.peerQuota,"96.00%");
+  assert.equal(data.leftLabel,"Codex · 5小时");
+  assert.equal(data.rightLabel,"Gemini · 7天");
+  data=pair({...opts,dualLeftCaption:"status",dualRightCaption:"status"});
+  assert.match(data.leftLabel,/运行中$/);
+  assert.match(data.rightLabel,/待授权$/);
+  data=pair({...opts,dualLeftCaption:"custom",dualLeftText:"助手",dualRightCaption:"reset"});
+  assert.equal(data.leftLabel,"Codex · 助手");
+  assert.match(data.rightLabel,/2时$/);
+  data=pair({...opts,peer:"none"});
+  assert.equal(data.quota,"1.00%");
+  assert.equal(data.leftLabel,"");
+  assert.equal(data.rightLabel,"");
+});
+
+test("alternate metric respects the existing second window and keeps the chosen fixed cycle on return",async()=>{
+  const pair=await desktop([weekly,hourly,provider],[]);
+  const opts={tool:"Antigravity",peer:"Codex",dualLeftPeriod:"five"};
+  const other=pair({...opts,dualLeft:"second"});
+  assert.equal(other.leftLabel,"Gemini · 7天");
+  assert.equal(other.windows[1].value,"96.00%");
+  assert.equal(pair(opts).quota,"0.00%");
+  assert.equal(pair(opts).leftLabel,"Gemini · 5小时");
+});
+
 test("automatic pairing replaces an idle recent tool without swapping the active sides",async()=>{
   const signals={Codex:{running:1},Antigravity:{running:1}};
   const pair=await desktop([provider,weekly],[codex(10),gemini(20)],signals);

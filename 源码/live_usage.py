@@ -217,6 +217,10 @@ def _skip_live(prefix):
         return True
     if event[1] == b"function_call":
         return b"request_user_input" not in prefix
+    if event[1] == b"message":
+        # Keep the small structured reply, not arbitrary messages/images.
+        # SignalRecords checks the sender, envelope and question ID.
+        return b"<send_user_message_question_reply>" not in prefix
     if event[1] == b"item_completed":
         return b"AgentMessage" not in prefix and b"UserMessage" not in prefix
     return event[1] not in (b"task_started", b"task_complete", b"turn_aborted", b"user_message")

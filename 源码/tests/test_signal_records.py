@@ -85,6 +85,17 @@ class SignalTests(unittest.TestCase):
             text = "<send_user_message_question_reply>" + value + "</send_user_message_question_reply>"
             self.assertEqual(self.codex(type="user_message", message=text), [])
 
+    def test_batched_replies_skip_bad_entries_and_merge_content_blocks(self):
+        def block(*ids):
+            body = json.dumps([{"questionItemId": key, "answer": BODY} for key in ids])
+            return {"type": "input_text", "text": "<send_user_message_question_reply>" + body +
+                    "</send_user_message_question_reply>"}
+        keys = [["request_user_input_async", name, 0] for name in ("first", "other")]
+        content = [block("bad", 1, json.dumps(keys[0])), block(keys[0], keys[1], ["unknown", "no", 0])]
+        received = self.codex("response_item", type="message", role="user", content=content)
+        self.assertEqual([(r[1], r[-1]) for r in received], [("answer", "first"), ("answer", "other")])
+        self.assertEqual(self.item("UserMessage", content=content)[-1][-1], "other")
+
     def test_claude_question_and_tool_results(self):
         self.assertEqual(self.claude("user", BODY, promptId="p"),
                          [("answer", "p", ""), ("start", "p", "")])

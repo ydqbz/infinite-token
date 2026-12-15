@@ -62,6 +62,14 @@
 .desktop-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .desktop-pair .desktop-field,.desktop-pair .desktop-field:first-of-type {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;border:0;padding:0;margin:0}
 .desktop-pair .desktop-field select {width:100%;max-width:none;min-height:36px}
+.desktop-side {display:grid;align-content:start;gap:12px;min-width:0}
+.desktop-side select:disabled {opacity:.58}
+.desktop-text {display:flex;align-items:center;gap:8px;min-width:0;border:1px solid var(--line);
+  border-radius:7px;background:var(--soft);padding:0 10px}
+.desktop-text input {min-width:0;flex:1;height:34px;font-size:13px;color:var(--ink);border:none;
+  background:transparent;padding:0;outline:none}
+.desktop-text:focus-within {outline:2px solid var(--accent-visible);outline-offset:2px}
+.desktop-text span {font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 .desktop-pair b,.desktop-rate b {font-size:13px;font-weight:550}
 .desktop-layout [hidden] {display:none}
 .desktop-layout-head,.desktop-rate {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:15px}
@@ -82,10 +90,30 @@
 #desktop-preview[data-face=dark] {--meter-panel:#252229;--meter-ink:#f8f8fb;--meter-muted:#c2c0c7;color:color-mix(in srgb,var(--accent) 54%,white)}
 #desktop-preview svg {display:block;width:min(100%,515px);height:auto;filter:drop-shadow(0 3px 5px #0002)}
 #desktop-preview text {font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
-.desktop-signals {border-top:1px solid var(--line);margin-top:18px}
+.desktop-signals {border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+.desktop-signals .desktop-config>div {min-width:0}
 .desktop-signals .si-option {margin:0;padding:0;border:0}
 .desktop-signals .si-option:first-of-type {margin:0}
 .desktop-signals .si-option+.si-option {margin-top:13px}
+.desktop-signals .desktop-signal-key+.si-option {margin-top:18px}
+.desktop-tone {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;margin-top:12px}
+.desktop-tone .desktop-field {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:14px}
+.desktop-tone .desktop-field b {font-size:13px;font-weight:500}
+.desktop-tone .desktop-field select {width:100%;max-width:none}
+.desktop-tone button {display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:34px;
+  padding:0 10px;font-size:13px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--accent-visible)}
+.desktop-tone button:hover:not(:disabled) {background:var(--tint-panel)}
+.desktop-tone button:focus-visible {outline:2px solid var(--accent-visible);outline-offset:2px}
+.desktop-tone button:disabled {cursor:not-allowed;color:var(--muted);opacity:.65}
+.desktop-balance {display:grid;grid-template-columns:minmax(0,1.13fr) minmax(0,1fr);
+  gap:clamp(20px,3vw,44px);align-items:center;margin-top:17px;padding-top:15px;border-top:1px solid var(--line)}
+.desktop-balance>div {display:flex;gap:10px;align-items:center}
+.desktop-balance p {margin:0;color:var(--muted);line-height:1.6;font-size:12px}
+.desktop-low-ring {width:17px;height:17px;flex:none;border-radius:50%;border:2px solid #f6546099;
+  border-top-color:#ff646f;box-shadow:inset 0 0 5px 1px #ff42568c}
+.desktop-low-ring.off {border-color:var(--line);box-shadow:none}
+.desktop-balance .desktop-field {display:grid;grid-template-columns:auto minmax(0,1fr);gap:14px}
+.desktop-balance .desktop-field select {max-width:none;width:100%}
 .desktop-signals button[role=switch]:focus-visible {outline:2px solid var(--accent-visible);outline-offset:3px}
 .desktop-signal-key {display:flex;flex-wrap:wrap;gap:9px 17px;margin-top:13px;font-size:12px;color:var(--muted)}
 .desktop-signal-key span {display:inline-flex;align-items:center;gap:6px}
@@ -97,9 +125,13 @@
 @keyframes desktop-breathe {50%{opacity:.34}}
 @container (max-width: 775px){
   .desktop-config {grid-template-columns:1fr}
+  .desktop-balance {grid-template-columns:minmax(0,1fr);gap:8px}
+  .desktop-balance .desktop-field {grid-row:1}
   #desktop-preview {min-height:76px;padding-inline:1px}
 }
 @container (max-width: 335px){
+  .desktop-tone {align-items:end}
+  .desktop-tone .desktop-field {grid-template-columns:minmax(0,1fr);gap:6px}
   .desktop-pair {grid-template-columns:1fr}
   .desktop-choice button {padding-inline:7px}
 }

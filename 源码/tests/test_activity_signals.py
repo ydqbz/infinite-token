@@ -36,6 +36,85 @@ class StripSignals(unittest.TestCase):
         self.frame = self.meter.sample()
         return self.frame["activity"].get("Codex", {})
 
+    def ask(self, call, path=None):
+        self.write("function_call", path, kind="response_item", name="request_user_input_async", call_id=call)
+        self.write("item_completed", path, item=dict(type="AgentMessage", id=call, questions=[dict(text="PRIVATE")]))
+
+    def codex_reply(self, call, path=None, age=0, role="user"):
+        # Some desktop turns append this record without either user_message
+        # or item_completed.UserMessage. The content is not a tool result.
+        key = json.dumps(["request_user_input_async", call, 0])
+        body = json.dumps([dict(questionItemId=key, answer="PRIVATE")])
+        text = "<send_user_message_question_reply>\n" + body + "\n</send_user_message_question_reply>"
+        self.write("message", path, kind="response_item", role=role, age=age,
+                   content=[dict(type="input_text", text=text)])
+
+    def test_codex_response_item_resolves_only_its_question_and_session(self):
+        self.tick()
+        self.write("task_started", turn_id="t")
+        self.ask("first")
+        self.ask("second")
+        self.ask("first", self.other)
+        self.assertEqual(self.tick()["waiting"], 2)
+        self.codex_reply("first")
+        self.assertEqual(self.tick()["waiting"], 2)
+        self.codex_reply("first")  # repeated delivery cannot clear the other question
+        self.assertEqual(self.tick()["waiting"], 2)
+        self.codex_reply("second")
+        self.assertEqual(self.tick()["waiting"], 1)
+        self.codex_reply("first", self.other)
+        act = self.tick()
+        self.assertEqual(act["waiting"], 0)
+        self.assertNotIn("askId", act)
+        self.assertNotIn("PRIVATE", json.dumps(self.frame))
+
+    def test_codex_only_explicit_user_reply_envelopes_close_response_item_questions(self):
+        self.tick()
+        self.ask("one")
+        self.assertEqual(self.tick()["waiting"], 1)
+        self.write("message", kind="response_item", role="user", content=[
+            dict(type="input_text", text="Files mentioned by the user: PRIVATE"),
+            dict(type="input_image", image_url="data:image/png;base64,AA==")])
+        self.write("message", kind="response_item", role="user",
+                   content=[dict(type="input_text", text="<environment_context>PRIVATE</environment_context>")])
+        self.codex_reply("one", role="system")
+        self.codex_reply("one", role="developer")
+        self.assertEqual(self.tick()["waiting"], 1)
+        self.codex_reply("one")
+        self.assertEqual(self.tick()["waiting"], 0)
+
+    def test_codex_delayed_matching_reply_clears_after_terminal_without_reactivation(self):
+        self.tick()
+        self.tick(4)
+        self.write("task_started", turn_id="t")
+        self.ask("one")
+        self.tick()
+        self.tick(9)
+        self.tick(9)  # keep polling while delivery falls behind the 15s freshness window
+        self.write("task_complete", turn_id="t")
+        self.assertEqual(self.tick()["waiting"], 1)
+        self.codex_reply("one", age=21)  # predates the question
+        self.assertEqual(self.tick()["waiting"], 1)
+        self.codex_reply("one", age=18)  # after the question, before task_complete
+        self.assertFalse(self.tick())
+        self.codex_reply("one")
+        self.assertFalse(self.tick())
+
+    def test_codex_repeated_reply_does_not_wake_an_idle_session(self):
+        self.tick()
+        self.write("task_started", turn_id="t")
+        self.ask("one")
+        self.tick()
+        self.codex_reply("one")
+        self.assertEqual(self.tick()["running"], 1)
+        for _ in range(29):
+            self.tick(10)
+        self.codex_reply("one")  # duplicate must not extend the 300s activity lease
+        self.assertEqual(self.tick()["running"], 1)
+        self.assertFalse(self.tick(9))
+        self.codex_reply("one")
+        self.assertFalse(self.tick())
+
     def test_two_chats_on_one_tool_and_fresh_ids(self):
         self.write("task_complete", turn_id="old")
         self.assertFalse(self.tick())

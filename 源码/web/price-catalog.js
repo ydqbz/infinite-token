@@ -90,17 +90,22 @@ function priceDetail(p,day,added) {
   ${changeSummary(p.latestChange)}${proof||terms||launch?`<p class="footnote">${proof} ${terms} ${launch}</p>`:""}</article>`;
 }
 
-const manualPriceRefresh={pending:false,status:null,error:"",requested:false};
+const manualPriceRefresh={pending:false,status:null};
+function priceScheduleNote(status){
+ if(!status.autoRefresh)return "";
+ if(status.nextCheck&&["failed","partial"].includes(status.state)){
+  return status.nextCheck.slice(11,19)+"自动重试";
+ }
+ return "北京时间零点自动核价，启动时补查当日价格";
+}
 function refreshNotice(status,pending=[],added=list(status.addedModels),localCount=0) {
  const manual=manualPriceRefresh;
- const checked=manual.requested||status.refreshing||status.attempted||added.length;
+ const checked=manual.pending||status.refreshing||status.attempted||added.length;
  if(!checked&&!pending.length)return "";
  const failed=list(status.failedSources),changed=list(status.changedModels);
  const names=ids=>ids.slice(0,3).join("、")+(ids.length>3?`等${ids.length}个`:"");
  let title,body;
- if(manual.error){
-  title="暂时无法确认核价结果";body=manual.error;
- }else if(status.refreshing||manual.pending){
+ if(status.refreshing||manual.pending){
   title="正在刷新官方价格";
   body=status.totalSources?`已核查${status.completedSources||0}/${status.totalSources}个来源`:"正在连接官方价格来源…";
  }else{
@@ -113,8 +118,8 @@ function refreshNotice(status,pending=[],added=list(status.addedModels),localCou
    title=checked?title+"，"+missing:missing;
   }
   const local=localCount?`另有${localCount}个仅在本机识别，未计入官方目录`:"";
-  body=[status.attempted?"核查于"+status.attempted.slice(0,10):"",counts,local,added.length?"本次新增 "+names(added):"",changes,
-   pending.length?"当日待核实 "+names(pending.map(p=>p.model)):"",failed.length?"待重试 "+failed.join("、"):""].filter(Boolean).join(" · ");
+  body=[status.attempted?"核查于"+status.attempted.slice(0,19).replace("T"," "):"",counts,local,added.length?"本次新增 "+names(added):"",changes,
+   pending.length?"当日待核实 "+names(pending.map(p=>p.model)):"",failed.length?"待重试 "+failed.join("、"):"",priceScheduleNote(status)].filter(Boolean).join(" · ");
  }
  const busy=manual.pending||status.refreshing;
  return `<div class="price-notice" role="status" data-busy="${!!busy}"><span class="price-indicator" aria-hidden="true"></span><div><strong>${esc(title)}</strong><small>${esc(body)}</small></div></div>`;
@@ -124,7 +129,7 @@ async function refreshPrices(models=false) {
  const manual=manualPriceRefresh;
  if(manual.pending)return;
  manual.models=models;
- manual.requested=true;manual.pending=true;manual.error="";manual.status={refreshing:true};
+ manual.pending=true;manual.status={refreshing:true};
  render();
  try{
   manual.status=await get(models?"/api/models/refresh":"/api/prices/refresh",{method:"POST",headers:{"X-Infinite-Token":"1","Content-Type":"application/json"},body:"{}"});
@@ -138,8 +143,8 @@ async function refreshPrices(models=false) {
    if(manual.status.refreshing&&["prices","models"].includes(state.view))render();
   }while(manual.status.refreshing);
  }catch(error){
-  manual.status={refreshing:false};
-  manual.error=error.message+"。可重新刷新查看。";
+  manual.status=null;
+  toast("暂时无法确认核价结果，"+error.message);
  }finally{
   manual.pending=false;
   await load();
@@ -159,7 +164,7 @@ function prices(d) {
  if(!manual.pending&&manual.status?.attempted&&d.priceStatus?.attempted>=manual.status.attempted)manual.status=null;
  const status=manual.pending?manual.status:(d.priceStatus?.refreshing?d.priceStatus:manual.status||d.priceStatus||{});
  const busy=manual.pending||status.refreshing;
- const retry=manual.error||list(status.failedSources).length||status.state==="failed";
+ const retry=list(status.failedSources).length||status.state==="failed";
  const added=new Set(list(status.addedModels??d.priceStatus?.addedModels));
  const rows=list(d.prices).slice().sort(byModelRelease);
  const used=rows.filter(p=>p.usedTokens>0), pending=used.filter(hasPriceGap);
@@ -184,7 +189,7 @@ function prices(d) {
   <select id="price-company" aria-label="价格公司">${options(companies,panels.vendor,"全部厂商")}</select>
   <select id="price-family" aria-label="模型系列">${options(families,panels.family,"全部系列")}</select>
   <input type="search" id="price-search" placeholder="搜索模型" aria-label="搜索模型" value="${esc(panels.search)}">
-  ${btn(busy?"正在核价…":retry?"重新刷新价格":"刷新官方价格",`data-action="refresh-prices" ${busy?"disabled":""}`,"tiny")}</div>`;
+  ${btn(busy?"正在核价…":retry?"立即重试":"刷新官方价格",`data-action="refresh-prices" ${busy?"disabled":""}`,"tiny")}</div>`;
  const top=toolbar+refreshNotice(status,pending,[...added],local.length);
  if(!active)return `<div class="stack pricing-page">${top}<div class="panel empty">没有匹配的模型。</div></div>`;
  const rowState=dayPriceStatus;

@@ -116,12 +116,12 @@ def parse_snapshot(raw, now):
 # recognized pool header (Gemini and Claude/GPT) and its two remaining percentages.
 _HEADER = re.compile(r"(gemini(?:模型|models?)|claude(?:与|和|&|and)gpt(?:模型|models?))")
 _LABEL = re.compile(
-    r"(每周限额|每周上限|每周限制|周限额|每週上限|weeklylimit(?:remaining)?|"
-    r"5小时限额|5小时上限|5小时限制|5小時限額|5小時上限|五小时限制|五小时限额|5-?hourlimit(?:remaining)?|fivehourlimit(?:remaining)?)"
+    r"(每周限额|每周上限|每周限制|周限额|每週限額|每週上限|weeklylimit(?:remaining)?|"
+    r"5小时限额|5小时上限|5小时限制|5小時限額|5小時上限|5小時限制|五小时限制|五小时限额|五小時限制|5-?hourlimit(?:remaining)?|fivehourlimit(?:remaining)?)"
 )
 _REMAINING = re.compile(
-    r"([0-9]{1,3}(?:[.,][0-9]{1,2})?)%(?:剩余(?:每周限制|五小时限制)?|remaining|left)|"
-    r"(?:剩余(?:每周限制|五小时限制)?|remaining)([0-9]{1,3}(?:[.,][0-9]{1,2})?)%"
+    r"([0-9]{1,3}(?:[.,][0-9]{1,2})?)%(?:(?:剩余|剩餘)(?:每周限制|五小时限制|五小時限制|weeklylimit|5-?hourlimit|fivehourlimit)?|remaining|left)|"
+    r"(?:剩余|剩餘|remaining)([0-9]{1,3}(?:[.,][0-9]{1,2})?)%"
 )
 _DURATION = re.compile(
     r"(?:(?P<days>[0-9])(?:天|days?|d))?"
@@ -138,14 +138,14 @@ _WINDOWS = {
 def _delay(text, limit):
     # The desktop panel omits a reset when no cycle is active, and rounds
     # relative times. Never fill in a reset based on the nominal window.
-    if text.startswith("resetsin"):
-        text = text.removeprefix("resetsin")
-        if text.startswith(("<1m", "<1minute")):
+    if text.startswith(("resetsin", "refreshesin")):
+        text = re.sub(r"^(?:resetsin|refreshesin)", "", text, count=1)
+        if text.startswith(("<1m", "<1minute", "afewseconds")):
             return 60
-    elif "后重置" in text or "后置" in text or "后重設" in text or "后設" in text:
+    elif re.search(r"(?:后|後)(?:[重]?(?:置|設)|刷新|更新)", text):
         # Windows OCR can omit 重 and see the small progress ring as O.
-        text = re.split("后[重]?(?:置|設)", text, maxsplit=1)[0]
-        if text.endswith(("不到1分钟", "不到1分鐘", "不到1分", "<1分钟", "<1分鐘", "<1分")):
+        text = re.split(r"(?:后|後)(?:[重]?(?:置|設)|刷新|更新)", text, maxsplit=1)[0]
+        if text.endswith(("不到1分钟", "不到1分鐘", "不到1分", "<1分钟", "<1分鐘", "<1分", "几秒", "幾秒")):
             return 60
         suffix = re.search(r"[0-9天小时小時分钟分鐘]+$", text)
         if not suffix:
@@ -178,8 +178,12 @@ def parse_panel(text, observed_at, origin="ag-app"):
         if group in seen_groups:
             return []
         seen_groups.add(group)
-        labels = list(_LABEL.finditer(section))
-        if len(labels) != 2 or labels[0].start() > 96 or labels[1].start() > 256:
+        labels = [
+            m for m in _LABEL.finditer(section)
+            if not (m.start() > 0 and section[m.start() - 1] == "%")
+            and not section[max(0, m.start() - 2):m.start()].endswith(("剩余", "剩餘"))
+        ]
+        if len(labels) != 2 or labels[0].start() > 160 or labels[1].start() > 512:
             return []
         for index, label in enumerate(labels):
             period = "5小时额度" if label[0].startswith(("5", "five", "五")) else "7天额度"
@@ -354,7 +358,7 @@ def watch(stop, update):
                 return
             if rows:
                 update("live", rows)
-                delay = 15
+                delay = 2
             else:
                 update("not-open", [])
         except (OSError, ValueError, subprocess.SubprocessError):

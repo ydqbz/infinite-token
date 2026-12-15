@@ -724,6 +724,7 @@ class Ledger:
             self._price_status.update(completedSources=completed, verifiedCount=verified)
 
     def _refresh_prices(self):
+        started = dt.datetime.now(ZONE).isoformat(timespec="seconds")
         try:
             # Network fetches do not occupy the SQLite writer or delay log discovery.
             outcome = pricing.refresh(self.directory, self._price_progress)
@@ -740,7 +741,7 @@ class Ledger:
                     raise
         except Exception as exc:
             outcome = dict(state="failed", message=f"更新价格未完成（{type(exc).__name__}），可重试",
-                           attempted=dt.datetime.now(ZONE).isoformat(timespec="seconds"))
+                           attempted=started)
         with self.lock:
             self._price_status.update(outcome)
             self.price_busy = False

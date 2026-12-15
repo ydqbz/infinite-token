@@ -42,6 +42,36 @@ test("count actual projects and preserve categories",()=>{
   assert.equal(flowCount([],false),"0个项目");
 });
 
+test("price notice shows Beijing check time and retry, then clears it on recovery",()=>{
+  const context={list:a=>a||[],esc:String};
+  const {refreshNotice}=functions("price-catalog.js","const manualPriceRefresh=","async function refreshPrices(",context);
+  const status={autoRefresh:true,attempted:"2026-12-15T00:00:01+08:00",verifiedCount:54,totalModels:55,
+    state:"partial",failedSources:["DeepSeek"],nextCheck:"2026-12-15T00:02:01+08:00"};
+  const pending=refreshNotice(status);
+  assert.match(pending,/2026-12-15 00:00:01/);
+  assert.match(pending,/DeepSeek.*00:02:01自动重试/);
+  const complete=refreshNotice({...status,state:"ok",verifiedCount:55,failedSources:[]});
+  assert.match(complete,/55\/55.*零点自动核价/);
+  assert.doesNotMatch(complete,/重试/);
+  assert.doesNotMatch(refreshNotice({...status,autoRefresh:false}),/自动重试|自动核价/);
+});
+
+test("normal polling follows midnight or retry and restores a stale page without changing the selected date",()=>{
+  const now=Date.parse("2026-12-14T23:59:59+08:00");
+  const state={date:"2026-11-05",data:{today:"2026-12-14",priceStatus:{nextCheck:"2026-12-15T00:00:00+08:00"}}};
+  let loads=0;
+  const {ledgerPollDelay,refreshAfterRestore}=functions("app.js","function ledgerPollDelay(","document.addEventListener(\"visibilitychange\"",{
+    Date:{parse:Date.parse,now:()=>now},state,document:{hidden:false},loading:false,
+    localDate:()=>"2026-12-15",load:()=>loads++
+  });
+  assert.equal(ledgerPollDelay(state.data),2200);
+  assert.equal(ledgerPollDelay({priceStatus:{refreshing:true}}),1800);
+  assert.equal(ledgerPollDelay({}),30000);
+  refreshAfterRestore();
+  assert.equal(loads,1);
+  assert.equal(state.date,"2026-11-05");
+});
+
 test("price catalog sorts all pages by release, keeps selection and explains local IDs",()=>{
   const panels={priceModel:"",priceScope:"",search:""};
   const context=vm.createContext({panels,document:{addEventListener(){}},URL,estimatePanel:()=>""});

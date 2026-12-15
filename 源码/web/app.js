@@ -126,7 +126,7 @@ async function load(){
     $("date").value=d.date;
     $("date").max=d.today||localDate();
     render();
-    timer=setTimeout(load,(d.status?.scanning||d.priceStatus?.refreshing)?1800:30000);
+    timer=setTimeout(load,ledgerPollDelay(d));
   }catch(error){
     if(version!==state.version)return;
     $("connection").textContent="连接中断";
@@ -136,6 +136,19 @@ async function load(){
     timer=setTimeout(load,8000);
   }finally{if(version===state.version)loading=false;}
 }
+function ledgerPollDelay(d){
+  if(d.status?.scanning||d.priceStatus?.refreshing)return 1800;
+  // Reuse the normal poll, timed just after the Beijing midnight / retry tick.
+  const due=Date.parse(d.priceStatus?.nextCheck);
+  return Number.isFinite(due)?Math.min(30000,Math.max(1800,due-Date.now()+1200)):30000;
+}
+function refreshAfterRestore(){
+  const d=state.data;
+  if(!document.hidden&&!loading&&d&&(d.today!==localDate()||d.priceStatus?.refreshing||
+      Date.parse(d.priceStatus?.nextCheck)<=Date.now()))load();
+}
+document.addEventListener("visibilitychange",refreshAfterRestore);
+window.addEventListener("focus",refreshAfterRestore);
 window.addEventListener("usage-change",event=>{
   // The live stream only sends a revision; all costs still come from a committed ledger.
   if(window.InfiniteDesktop?.deferUsage(event.detail))return;
@@ -177,8 +190,7 @@ function modelRefresh(d,rows){
   const hints=(!state.source||state.source==="Antigravity")?list(d.unmeteredAntigravity)
     .filter(name=>!state.model||state.model===name):[];
   const messages=[];
-  if(manual.error)messages.push(manual.error);
-  else if(manual.pending&&status.scanning)messages.push("正在同步本机模型和用量…");
+  if(manual.pending&&status.scanning)messages.push("正在同步本机模型和用量…");
   else if(busy)messages.push(status.totalSources?`正在核对费率 · ${status.completedSources||0}/${status.totalSources}个来源`:"正在读取本机记录并核对官方费率…");
   else if(d.status?.scanning)messages.push(d.status.message);
   else if(manual.models){
@@ -186,8 +198,11 @@ function modelRefresh(d,rows){
     else if(status.attempted){
       const added=list(status.addedModels);
       messages.push(`已核实${status.verifiedCount||0}个模型费率`+(added.length?`，新增${added.length}个`:""));
-      if(list(status.failedSources).length)messages.push("待重试 "+status.failedSources.join("、"));
     }
+  }
+  if(!busy&&(waiting.length||manual.models)&&["partial","failed"].includes(status.state)){
+    if(list(status.failedSources).length)messages.push("待重试 "+status.failedSources.join("、"));
+    if(status.autoRefresh)messages.push(priceScheduleNote(status));
   }
   if(!busy&&waiting.length){
     const pending=new Set(list(d.prices).filter(p=>!p.applicable).map(p=>p.model));
@@ -318,8 +333,8 @@ function renderView(){
     return;
   }
   const busy=d.status?.scanning;
-  $("connection").textContent=busy?"正在扫描":"本地账本";
-  $("connection").classList.toggle("busy",!!busy);
+  $("connection").textContent=busy?"正在扫描":d.priceStatus?.refreshing?"正在核价":"本地账本";
+  $("connection").classList.toggle("busy",!!(busy||d.priceStatus?.refreshing));
   const content=$("content");
   updateDateMeta(d);
   const markup=["quotas","habits","settings"].includes(state.view) ? StudioInsights.page(state.view)

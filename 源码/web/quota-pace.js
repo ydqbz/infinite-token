@@ -65,7 +65,7 @@ const QuotaPace = (() => {
     const actual = {value:row.remaining, basis:"snapshot"};
     // The CLI account may differ from the App and quotas apply to model
     // groups. Never decrement every pool for a single App request.
-    if (["agy","ag-app","ag-image"].includes(row.origin) || !snapshot?.sources.includes(row.provider) || row.remaining <= 0 ||
+    if (["agy","ag-app","ag-image","codex-app"].includes(row.origin) || !snapshot?.sources.includes(row.provider) || row.remaining <= 0 ||
         row.observedAt > now || now - row.observedAt > maxAge) {
       balances.delete(key);
       return actual;
@@ -116,6 +116,7 @@ const QuotaPace = (() => {
     if (now - row.observedAt > maxAge) return result("等待新快照","额度快照超过15分钟");
     if (row.remaining === 0) return result("额度已用完","最近快照余额为零",0);
     if (row.origin === "agy") return result("仅显示快照","以CLI账号的额度为准");
+    if (row.origin === "codex-app") return result("仅显示快照","以Codex桌面端显示的周额度为准");
     if (row.origin === "ag-app" || row.origin === "ag-image") return result("仅显示快照","模型组共享额度，按来源记录显示");
     let speed = row.ratePerSecond, balance = row.remaining, note;
     const monitored = snapshot?.sources.includes(row.provider);

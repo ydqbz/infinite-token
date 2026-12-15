@@ -257,6 +257,10 @@ internal sealed partial class FloatingMeter : Form
         UpdateSignals(now);
         if (Dual) AccessibleName += "，" + Summary.peerName + " " + Summary.peerPeriod + " 剩余 " + Summary.peerQuota
             + "，今日 " + Summary.peerTokens + " Token，API折算 " + Summary.peerCost;
+        if (Dual && Summary.leftLabel!="" && Summary.rightLabel!="")
+            AccessibleName += "，左侧副标题 " + Summary.leftLabel + "，右侧副标题 " + Summary.rightLabel;
+        if (LowBalance(false)) AccessibleName += "，" + Summary.sourceName + " 额度不足";
+        if (Dual && LowBalance(true)) AccessibleName += "，" + Summary.peerName + " 额度不足";
         RefreshSurface();
     }
 
