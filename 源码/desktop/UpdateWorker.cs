@@ -1,4 +1,4 @@
-// Out-of-process portable updater. All changes are confined to the program volume.
+// Out-of-process portable updater. Retarget only existing links to this installation.
 using System;
 using System.IO;
 using System.Text;
@@ -8,9 +8,12 @@ using System.Diagnostics;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 internal sealed class UpdateJob {
     public string target {get;set;}
+    public string folder {get;set;}
     public string version {get;set;}
     public string data {get;set;}
     public string cwd {get;set;}
@@ -100,7 +103,10 @@ internal sealed class OwnedProcess : IDisposable {
 internal static class UpdateWorker {
     static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
     static readonly string Stage=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-    static readonly string Root=Directory.GetParent(Stage).FullName;
+    static readonly string StageParent=Directory.GetParent(Stage).FullName;
+    static string Root=StageParent;
+    static readonly StringComparison Same=StringComparison.OrdinalIgnoreCase;
+    static readonly Regex VersionFolder=new Regex(@"\AV[0-9]+\.[0-9]+\.[0-9]+\z");
     static readonly string[] Notices={"LICENSE","第三方许可.txt","版本说明.md","使用说明.md"};
     static string InStage(string name) {return Path.Combine(Stage,name);}
     static string InRoot(string name) {return Path.Combine(Root,name);}
@@ -133,7 +139,68 @@ internal static class UpdateWorker {
     static void Finish() {
         foreach(var name in new[]{"job.json","ready","port","old.exe","Infinite Token.exe"}) File.Delete(InStage(name));
         foreach(var name in Notices) {File.Delete(InStage(name)); File.Delete(InStage(name+".old"));}
-        Text(InStage("finished"),"1");
+        Text(InStage("finished"),Root==StageParent ? "1" : Path.GetFileName(Root));
+    }
+    static void CheckFolder(UpdateJob j) {
+        if(String.IsNullOrEmpty(j.folder)) return;
+        string next="V"+j.version;
+        if(!VersionFolder.IsMatch(j.folder) || !VersionFolder.IsMatch(next) ||
+           !Path.GetFileName(Stage).StartsWith(".infinite-token-update-"+next+"-",StringComparison.Ordinal) ||
+           j.target!="Infinite Token.exe") throw new IOException("版本目录不符合要求");
+        Root=Path.Combine(StageParent,j.folder);
+        if(!String.Equals(j.data,InRoot("数据"),Same) || !Directory.Exists(j.data) ||
+           ((File.GetAttributes(Root)|File.GetAttributes(j.data))&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("仅支持随程序存放的本地数据目录");
+        string destination=Path.Combine(StageParent,next);
+        if(File.Exists(destination) || Directory.Exists(destination)) throw new IOException("目标版本目录已存在");
+    }
+    static string Relocate(string path,string before,string after) {
+        if(String.Equals(path,before,Same) || path.StartsWith(before+Path.DirectorySeparatorChar,Same))
+            return after+path.Substring(before.Length);
+        return path;
+    }
+    static UpdateJob MoveFolder(UpdateJob job) {
+        string before=Root, after=Path.Combine(StageParent,"V"+job.version);
+        var next=new UpdateJob {
+            version=job.version,target=job.target,folder=job.folder,parent=job.parent,
+            data=Relocate(job.data,before,after),cwd=Relocate(job.cwd,before,after),
+            args=Array.ConvertAll(job.args,arg=>Relocate(arg,before,after))
+        };
+        CheckFolder(job);
+        Retry(delegate {Directory.Move(before,after);});
+        Root=after;
+        return next;
+    }
+    static void UpdateLinks(string shortcut,string before,string after) {
+        const string name="Infinite Token";
+        const string run=@"Software\Microsoft\Windows\CurrentVersion\Run";
+        string from=Path.Combine(before,name+".exe"), to=Path.Combine(after,name+".exe");
+        byte[] backup=null;
+        try {
+            if(File.Exists(shortcut)) {
+                SafeFile(shortcut);
+                dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+                dynamic link=shell.CreateShortcut(shortcut);
+                if(String.Equals((string)link.TargetPath,from,Same)) {
+                    backup=File.ReadAllBytes(shortcut);
+                    link.TargetPath=to;
+                    link.WorkingDirectory=Relocate((string)link.WorkingDirectory,before,after);
+                    link.IconLocation=Relocate((string)link.IconLocation,before,after);
+                    link.Save();
+                }
+            }
+            string prior="\""+from+"\" --tray";
+            using(var key=Registry.CurrentUser.OpenSubKey(run)) {
+                if(key==null || !String.Equals(key.GetValue(name) as string,prior,Same)) return;
+            }
+            using(var key=Registry.CurrentUser.OpenSubKey(run,true)) {
+                if(key!=null && String.Equals(key.GetValue(name) as string,prior,Same))
+                    key.SetValue(name,"\""+to+"\" --tray",RegistryValueKind.String);
+            }
+        } catch {
+            if(backup!=null) File.WriteAllBytes(shortcut,backup);
+            throw;
+        }
     }
     static List<string> Args(UpdateJob j, out string callerPort) {
         var args=new List<string>();
@@ -168,10 +235,16 @@ internal static class UpdateWorker {
     }
 
     static bool Install(UpdateJob j,string target,string previous) {
+        var original=j;
+        string before=Root;
         var changed=new List<string>();
         var created=new HashSet<string>();
         OwnedProcess child=null;
         try {
+            if(!String.IsNullOrEmpty(j.folder)) {
+                j=MoveFolder(j);
+                target=InRoot(j.target);
+            }
             Replace(InStage("Infinite Token.exe"),target,InStage("old.exe"));
             foreach(string name in Notices) {
                 if(!File.Exists(InStage(name))) continue;
@@ -193,6 +266,10 @@ internal static class UpdateWorker {
             if(address==null) throw new IOException("新版启动验证未通过");
             if(!String.IsNullOrEmpty(callerPort))
                 Text(Path.GetFullPath(Path.Combine(j.cwd,callerPort)),address);
+            if(Root!=before) {
+                string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                UpdateLinks(Path.Combine(desktop,"Infinite Token.lnk"),before,Root);
+            }
             SaveResult(j,"ok","已安装并验证新版");
             return true;
         } catch(Exception error) {
@@ -206,6 +283,12 @@ internal static class UpdateWorker {
                 if(File.Exists(InStage("old.exe"))) {
                     if(File.Exists(target)) Replace(InStage("old.exe"),target,null);
                     else File.Move(InStage("old.exe"),target);
+                }
+                if(Root!=before) {
+                    Retry(delegate {Directory.Move(Root,before);});
+                    Root=before;
+                    j=original;
+                    target=InRoot(j.target);
                 }
                 SaveResult(j,"failed","更新未完成，已保留原版本。"+error.Message);
                 var arguments=Array.ConvertAll(j.args,OwnedProcess.Quote);
@@ -229,6 +312,7 @@ internal static class UpdateWorker {
             j=Json.Deserialize<UpdateJob>(File.ReadAllText(InStage("job.json")));
             if(j==null || String.IsNullOrEmpty(j.target) || Path.GetFileName(j.target)!=j.target ||
                 !j.target.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)) return 2;
+            CheckFolder(j);
             var target=InRoot(j.target);
             var hash=System.Security.Cryptography.SHA256.Create().ComputeHash(Utf8.GetBytes(target.ToUpperInvariant()));
             using(var mutex=new Mutex(false,@"Local\InfiniteTokenUpdate-"+BitConverter.ToString(hash)))

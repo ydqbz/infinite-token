@@ -115,14 +115,13 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.2">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.3">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>低额度提醒</dt><dd>剩余额度不高于10%时，悬浮窗图标内圈亮红光，外圈仍用主题色显示运行状态。阈值可调整或关闭。</dd></div>
-      <div><dt>提醒与声音</dt><dd>从设置顶部的目录跳转到“提醒与声音”，可为需要处理和对话完成分别选音、试听或静音。修复部分Codex对话回复后仍显示待回复的问题。</dd></div>
-      <div><dt>双工具悬浮窗</dt><dd>左右两侧可分别设置副标题和额度周期。总速率曲线用虚线连接缺失的采样区间。</dd></div>
-      <div><dt>额度与计价</dt><dd>改进Codex周额度同步和Antigravity授权提醒。每天首次启动、跨过北京时间零点或睡眠恢复后会自动检查是否需要核价，兼容Google新版价格表。</dd></div>
+      <div><dt>额度旁的小钟</dt><dd>Codex额度超过15分钟没有更新时，百分比旁会出现小钟。展开“用量概览”可以查看上次同步时间。收到新读数后，小钟自动消失。</dd></div>
+      <div><dt>版本目录自动更新</dt><dd>使用默认账本且程序放在V1.5.3这类版本目录时，下次从软件内升级会同步目录名和桌面快捷方式。自定义目录保持原名。</dd></div>
+      <div><dt>清理旧升级文件</dt><dd>新版启动并核对账本后，自动清理可识别的旧安装包和旧更新说明，保留账本、设置和价格历史。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

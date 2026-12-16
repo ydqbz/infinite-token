@@ -33,6 +33,21 @@ test("the strip flags an old Codex snapshot without claiming the latest log scan
   assert.equal(api.desktopQuota("Antigravity").windows[0].stale,false);
 });
 
+test("the clock uses the reading time in Beijing, including the prior day, and clears after a new sample",async()=>{
+  const stamp=Date.parse("2026-12-16T00:30:00+08:00")/1000;
+  const clock=class extends Date{static now(){return stamp*1000;}};
+  const lines=[{...weekly,observedAt:stamp-3600,resetAt:stamp+86400},
+    {...daily,observedAt:stamp-901,resetAt:stamp+7200}];
+  const api=await load(lines,{},{Date:clock});
+  const rows=api.desktopQuota("Codex","week").windows;
+  assert.equal(rows[0].syncTime,"12/15 23:30");
+  assert.equal(rows[1].syncTime,"00:14");
+  const fresh=await load([{...lines[0],observedAt:stamp-900}],{},{Date:clock});
+  const current=fresh.desktopQuota("Codex").windows[0];
+  assert.equal(current.stale,false);
+  assert.equal(current.syncTime,"");
+});
+
 test("warning freshness is per quota period, including Antigravity and a real zero",async()=>{
   const clock=class extends Date{static now(){return now*1000;}};
   const api=await load([{...ag,observedAt:now-900,remaining:0},

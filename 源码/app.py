@@ -25,10 +25,10 @@ import antigravity_quota
 from flow import ProjectFlow
 from preferences import Preferences
 from updates import UpdateManager
-from install_update import cleanup_finished, start_install
+from install_update import cleanup_finished, cleanup_previous, start_install
 from desktop_host import DesktopHost
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -323,11 +323,25 @@ class PriceSchedule:
 
 def maintain(server,standalone,auto_prices):
     last_scan = time.monotonic()
+    # The worker verifies this new process, writes its result and releases
+    # its executable after startup. Wait for the first successful ledger scan.
+    cleanup_at = last_scan + 6 if getattr(sys, "frozen", False) else None
+    cleanup_deadline = last_scan + 100
     last_live = float("-inf")
     while not server.stopping.wait(1 if standalone else 5):
         moment = time.monotonic()
         if server.preparing_install.is_set():
             continue
+        if cleanup_at is not None and moment >= cleanup_at:
+            cleanup_finished(BASE)
+            status = server.ledger.status()
+            result = update_view(server).get("installResult") or {}
+            if (result.get("status") == "ok" and result.get("version") == VERSION
+                    and not status["scanning"] and not status.get("error")):
+                cleanup_previous(server.ledger.directory, VERSION)
+                cleanup_at = None
+            else:
+                cleanup_at = moment + 5 if moment < cleanup_deadline else None
         if standalone and server.desktop.exit_requested(server.last_visit):
             # Finish running jobs without scheduling new scans on the way out.
             if (server.ledger.status()["scanning"] or server.ledger.live_busy or server.ledger.price_busy
@@ -435,7 +449,10 @@ def main():
                 restart_args.append(flag)
         if args.port:
             restart_args.extend(["--port",str(args.port)])
-        if args.port_file:
+        # The worker's temporary port file is removed after verification.
+        # Never forward it as a caller-supplied path on a second in-app upgrade.
+        if args.port_file and not (args.port_file.name == "port" and
+                                   args.port_file.parent.name.startswith(".infinite-token-update-")):
             restart_args.extend(["--port-file",str(args.port_file.resolve())])
         def on_ready(archive,version,digest):
             install_release(server,archive,version,digest,restart_args)

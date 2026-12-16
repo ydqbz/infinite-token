@@ -31,7 +31,7 @@ foreach($name in 'System.Runtime.WindowsRuntime','System.Runtime','System.Runtim
 $sources = 'MeterPalette.cs','MeterMenu.cs','QuotaScreenshot.cs','Window.cs','DesktopControls.cs','FloatingMeter.cs','StripReading.cs','MeterArtwork.cs','MeterSignals.cs'  | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$dest" "/win32icon:$icon" "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $bundle 'Microsoft.Web.WebView2.WinForms.dll')" $refs $logos $sources
 if ($LASTEXITCODE -ne 0) { throw '桌面窗口编译失败' }
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Update.exe')" /reference:System.Web.Extensions.dll (Join-Path $PSScriptRoot 'UpdateWorker.cs')
+& $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Update.exe')" /reference:System.Web.Extensions.dll /reference:Microsoft.CSharp.dll (Join-Path $PSScriptRoot 'UpdateWorker.cs')
 if ($LASTEXITCODE -ne 0) { throw '更新程序编译失败' }
 & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /optimize+ "/out:$(Join-Path $bundle 'InfiniteToken.Antigravity.exe')" "/lib:$(Join-Path (Split-Path -Parent $compiler) 'WPF')" /reference:WindowsBase.dll /reference:UIAutomationClient.dll /reference:UIAutomationTypes.dll (Join-Path $PSScriptRoot 'AntigravityUsage.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Antigravity用量读取组件编译失败' }

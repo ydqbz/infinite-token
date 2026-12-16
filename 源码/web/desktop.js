@@ -157,7 +157,6 @@
         signal?.running?"运行中":signal?.completed?"已完成":"空闲";
     }else if(mode==="reset")tag=row?.reset?.includes("重置时间")?"未知":row?.reset?.replace(/后重置$/,"").replace("小时","时")||"暂无";
     else if(metric==="tokens"||metric==="cost")tag="今日";
-    else if(row?.stale)tag="旧值";
     else if(metric==="reset")tag="重置";
     else tag=row?.period?.split("·").pop().trim()||(metric==="second"?"次期":"额度");
     if(!tag)return name;

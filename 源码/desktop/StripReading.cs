@@ -23,6 +23,7 @@ internal sealed class StripReading
         public bool stale { get; set; }
         public bool aged { get; set; }
         public bool missing { get; set; }
+        public string syncTime = "";
         public string period { get; set; }
         public string value { get; set; }
         public string reset { get; set; }
@@ -89,7 +90,7 @@ internal sealed class StripReading
         foreach (double? n in rateHistory) if (n.HasValue && !(n >= 0 && n <= 1e18)) return false;
         foreach (var collection in new[] { windows, peerWindows })
             foreach (var p in collection)
-                if (p == null || !Safe(p.period) || !Safe(p.value) || !Safe(p.reset)) return false;
+                if (p == null || !Safe(p.period) || !Safe(p.value) || !Safe(p.reset) || !Safe(p.syncTime)) return false;
         foreach (var s in recent)
             if (s == null || !Safe(s.time) || !Safe(s.model) || !Safe(s.tokens)) return false;
         return Safe(sourceName) && Safe(freshness) && Safe(toolTokens) && Safe(toolCost) && Safe(weekSum);

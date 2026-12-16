@@ -171,6 +171,21 @@ internal sealed partial class FloatingMeter
         return FormatPercent(raw,Number(raw));
     }
 
+    // A stale reading keeps its own time marker, independent of the user caption.
+    private void TimedLabel(Graphics g,string text,Font font,Color color,float x,float y,float width,bool center=false)
+    {
+        float w;
+        using (var format = new StringFormat(StringFormat.GenericTypographic))
+            w=Math.Min(width-15,g.MeasureString(text,font,1000,format).Width);
+        if (center) x+=(width-w-15)/2;
+        Label(g,text,font,color,x,y,w);
+        float cx=x+w+9,cy=y+font.Size*.68f;
+        using (var pen=new Pen(Muted,1.15f) {StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}) {
+            g.DrawEllipse(pen,cx-4.8f,cy-4.8f,9.6f,9.6f);
+            g.DrawLines(pen,new[]{new PointF(cx,cy-2.6f),new PointF(cx,cy),new PointF(cx+1.9f,cy+1.2f)});
+        }
+    }
+
     private void DrawSide(Graphics g,bool peer,string name,string metric,int index,string percent)
     {
         var rows=peer?Summary.peerWindows:Summary.windows;
@@ -191,18 +206,12 @@ internal sealed partial class FloatingMeter
             if (name=="Antigravity" && period.Contains("Claude")) name="Claude/GPT";
         }
         string label=peer?Summary.rightLabel:Summary.leftLabel;
-        // Preserve the age warning even if a custom caption replaces it.
-        bool old=false;
-        if (row!=null && metric!="tokens" && metric!="cost") {
-            if (row.missing) text="暂无";
-            else if (row.stale) {
-                caption="旧值";
-                old=label!="" && !label.EndsWith("旧值",StringComparison.Ordinal);
-                if (old) text="旧 "+text;
-            }
-        }
-        Font font=old||text.Length>8||metric=="reset"?metricFont:valueFont;
-        Label(g,text,font,text=="—"||text=="暂无"?Muted:Ink,44,font==metricFont?5:3,70);
+        bool quotaMetric=row!=null && metric!="tokens" && metric!="cost";
+        if (quotaMetric && row.missing) text="暂无";
+        bool clock=quotaMetric && row.stale && !row.missing && text!="—";
+        Font font=text.Length>(clock?6:8)||metric=="reset"?metricFont:valueFont;
+        if (clock) TimedLabel(g,text,font,Ink,44,font==metricFont?5:3,70);
+        else Label(g,text,font,text=="—"||text=="暂无"?Muted:Ink,44,font==metricFont?5:3,70);
         if (label=="") label=name+(name.Length>7?" ":" · ")+caption;
         Label(g,label,smallFont,Muted,44,23,70);
     }
@@ -347,14 +356,17 @@ internal sealed partial class FloatingMeter
                 if (!emphasis) value=window==null?"暂无":"待同步";
                 break;
         }
-        if (window!=null && window.stale && (key=="quota" || key=="second" || key=="shared" || key=="reset"))
-            caption=key=="reset"?"距重置 · 旧值":PeriodCaption(window.period)+"旧值";
+        bool clock=window!=null && window.stale && !window.missing && (emphasis ||
+            (key=="shared" && value!="—") || (key=="reset" && value!="未知"));
         if (compactLine) {
-            Label(g,caption.Length==0?value:caption+" "+value,smallFont,Muted,x,23,width);
+            string line=caption.Length==0?value:caption+" "+value;
+            if (clock) TimedLabel(g,line,smallFont,Muted,x,23,width);
+            else Label(g,line,smallFont,Muted,x,23,width);
             return;
         }
         var font = value.Length>9 || key=="reset" || value=="待同步" || value=="暂无"?metricFont:valueFont;
-        CenterLabel(g,value,font,emphasis?Highlight:Ink,x,font==metricFont?5:3,width);
+        if (clock) TimedLabel(g,value,font,emphasis?Highlight:Ink,x,font==metricFont?5:3,width,true);
+        else CenterLabel(g,value,font,emphasis?Highlight:Ink,x,font==metricFont?5:3,width);
         CenterLabel(g,caption,smallFont,Muted,x,23,width);
     }
 
@@ -472,8 +484,10 @@ internal sealed partial class FloatingMeter
         string value=Percent(i);
         double n=Number(value);
         bool missing=Double.IsNaN(n);
-        string text=PeriodCaption(item.period)+(item.stale?"上次记录":"剩余");
-        Label(g,text,actionFont,Ink,18,top,106);
+        string text=PeriodCaption(item.period)+"剩余";
+        Label(g,text,actionFont,Ink,18,top,82);
+        if (item.stale && !missing && item.syncTime!="")
+            Label(g,"上次同步 "+item.syncTime,smallFont,Muted,104,top+1,110);
         RightLabel(g,missing?"待同步":value,metricFont,missing?Muted:Highlight,W-18,top,85);
         if(!missing && item.reset!="")RightLabel(g,item.reset,smallFont,Muted,W-108,top+1,126);
         Box(g,Track,18,top+25,W-36,4,2);
@@ -500,14 +514,17 @@ internal sealed partial class FloatingMeter
             string value = second ? PeerPercent(i) : Percent(i);
             bool missing=value=="—";
             float top=91+i*54;
-            Label(g,row!=null && row.stale?"上次记录":PeriodCaption(period),actionFont,Ink,x,top,59);
+            Label(g,PeriodCaption(period),actionFont,Ink,x,top,59);
             RightLabel(g,missing?(row!=null && row.missing?"暂无":"待同步"):value,metricFont,missing?Muted:Highlight,x+width,top-1,87);
             if (!missing)
             {
                 Box(g,Track,x,top+20,width,3,1.5f);
                 double n = Number(value);
                 if (n>0) Box(g,Highlight,x,top+20,(float)(width*Math.Min(n,100)/100),3,1.5f);
-                Label(g,reset==""?"未显示重置时间":reset,smallFont,Muted,x,top+26,width);
+                bool timed=row!=null && row.stale && row.syncTime!="";
+                float reserved=timed?(row.syncTime.Length>5?111:88):0;
+                Label(g,reset==""?"未显示重置时间":reset,smallFont,Muted,x,top+26,width-reserved);
+                if (timed) RightLabel(g,"上次同步 "+row.syncTime,smallFont,Muted,x+width,top+26,reserved-4);
             }
         }
         string stamp = second ? Summary.peerFreshness : Summary.freshness;

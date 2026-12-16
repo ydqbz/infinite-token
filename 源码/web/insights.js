@@ -157,6 +157,11 @@ const StudioInsights = (() => {
   function staleCodex(row,now=Date.now()/1000){
     return row.provider==="Codex"&&["codex-app","local"].includes(row.origin)&&now-row.observedAt>900;
   }
+  function syncTime(observed,now){
+    const day=seconds=>Math.floor((seconds+8*3600)/86400);
+    const stamp=displayTime(observed);
+    return day(observed)===day(now)?stamp.slice(-5):stamp;
+  }
   function freshness(row) {
     const old=Date.now()/1000-row.observedAt>900;
     const expired=row.resetAt!=null&&row.resetAt<=Date.now()/1000;
@@ -211,7 +216,9 @@ const StudioInsights = (() => {
       const value=active?(estimated?"≈":"")+(reading?.value??row.remaining).toFixed(2)+"%":"—";
       const reset=active&&row.resetAt!=null?resetText(row):"";
       const period=clean(row.window).replace(/额度$/,"")||"订阅";
-      return {period,value,reset,sharedGroup:clean(row.sharedGroup),stale:active&&staleCodex(row,now),
+      const stale=active&&staleCodex(row,now);
+      return {period,value,reset,sharedGroup:clean(row.sharedGroup),stale,
+        syncTime:stale?syncTime(row.observedAt,now):"",
         aged:!!quotaIssue||!Number.isFinite(row.observedAt)||now-row.observedAt>900};
     });
     const row=fixed?ordered[0]:live[0]||rows[0],old=row&&now-row.observedAt>900;
