@@ -338,7 +338,7 @@ def _rate_changes(before, after):
 
 
 class RateBook:
-    """Immutable evidence index for a ledger generation. Observations cover one calendar day."""
+    """Keep dated observations separate from inferred rates and published schedules."""
     def __init__(self, directory, current):
         self.latest = {row["model"]:row for row in current}
         seeds = {row["model"]:row for row in _seed()}
@@ -394,6 +394,28 @@ class RateBook:
         self.change_dates = {model:list(changes) for model, changes in self.changes.items()}
         self.lookup = lru_cache(maxsize=8192)(self._lookup)
 
+    def _gap_rate(self, model, before, after):
+        # dates includes schedule boundaries. Never use a boundary as a price
+        # observation or search past a disagreement for a more convenient match.
+        left = self.days.get((model, before))
+        right = self.days.get((model, after))
+        if not left or not right or left["company"] != right["company"] or _rate_changes(left, right):
+            return None
+        if any(name == model and before <= stamp <= after for name, stamp in self.conflicts):
+            return None
+        # An explicit change between scheduled tiers can leave the transition
+        # day itself unresolved, even when old snapshots overlap the schedules.
+        for rule in self.rules:
+            if rule["model"] == model and (rule["effectiveTo"] == before or rule["effectiveFrom"] == after):
+                if _rate_changes(rule, left):
+                    return None
+        delta = dt.timedelta(days=1)
+        return dict(left, checked=None, applicable=True, evidenceState="inferred",
+                    priceSource="前后核价一致，按相同费率补算", evidenceUrl=left["url"],
+                    observedBefore=before, observedAfter=after,
+                    effectiveFrom=(dt.date.fromisoformat(before) + delta).isoformat(),
+                    effectiveTo=(dt.date.fromisoformat(after) - delta).isoformat())
+
     def _lookup(self,model,day):
         model = canonical_model(model)
         latest = self.latest.get(model)
@@ -418,6 +440,10 @@ class RateBook:
                     return dict(row,applicable=True,evidenceUrl=row["url"],priceSource="官方公告覆盖",evidenceState="published",**details)
             days = self.dates.get(model, [])
             i = bisect_right(days, day)
+            if 0 < i < len(days) and (not release or days[i-1] >= release):
+                inferred = self._gap_rate(model, days[i-1], days[i])
+                if inferred:
+                    return {**inferred, **details}
             state, source = ("reference", "仅有早期价格记录") if i else ("unavailable", "暂无历史记录")
             details["lastObservedOn"] = days[i-1] if i else None
         return {**latest, **dict.fromkeys(LABELS), **details, "checked":None, "long":None, "peak":None,
@@ -444,7 +470,7 @@ def quote_row(event, row):
 
     if row is None:
         return pending("待计价：原始模型ID尚无已核实的官方费率")
-    for field in ("effectiveFrom","effectiveTo","termsUrl"):
+    for field in ("effectiveFrom","effectiveTo","termsUrl","evidenceState","observedBefore","observedAfter","priceSource"):
         if field in row:
             result[field] = row[field]
     if not row.get("applicable",True):
@@ -487,7 +513,8 @@ def quote_row(event, row):
         result["items"].append({"key":key, "label": LABELS[key], "tokens": count,
                                 "rate": rate, "cost": count * rate / 1_000_000})
     result["cost"] = sum(item["cost"] for item in result["items"])
-    result["note"] = "按使用日期匹配的标准API文本Token费率折算" + band
+    result["note"] = ("按前后两次相同的API费率补算" if row.get("evidenceState") == "inferred"
+                      else "按使用日期匹配的标准API文本Token费率折算") + band
     return result
 
 

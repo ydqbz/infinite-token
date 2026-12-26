@@ -44,12 +44,14 @@ def empty_group(**fields):
     return dict(tokens=0, pricedTokens=0, cost=0.0, events=0, **fields)
 
 
-def add(group, row):
+def add(group, row, inferred=False):
     group["events"] += 1
     group["tokens"] += row["tokens"]
     if row["cost"] is not None:
         group["pricedTokens"] += row["tokens"]
         group["cost"] += row["cost"]
+        if inferred and row["tokens"]:
+            group["inferredTokens"] = group.get("inferredTokens", 0) + row["tokens"]
 
 
 def rank(groups):
@@ -326,7 +328,8 @@ class Ledger:
         return company, cost
 
     def _sync_rates(self, db):
-        signature = "1.5.1-daily-ag1:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
+        # Re-evaluate existing gaps on upgrade even if the snapshots have not changed.
+        signature = "1.5.5-gap1:" + hashlib.sha256(json.dumps(self.rate_book.signature_rows(),sort_keys=True).encode()).hexdigest()
         prior = db.execute("SELECT v FROM meta WHERE k='price_signature'").fetchone()
         if prior and prior[0] == signature:
             return
@@ -755,6 +758,7 @@ class Ledger:
             if self._summary and self._summary[0] == revision:
                 return self._summary[1]
             days, model_groups, sources = {}, {}, {}
+            inferred_days = collections.Counter()
             for row in db.execute("""SELECT day,source,model,company,SUM(tokens) AS tokens,
                     SUM(CASE WHEN cost IS NULL THEN 0 ELSE tokens END) AS pricedTokens,
                     COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
@@ -762,6 +766,9 @@ class Ledger:
                 day,source,model,company = row["day"],row["source"],row["model"],row["company"]
                 days[day] = days.get(day,0) + row["tokens"]
                 group = model_groups.setdefault((source,model,company),empty_group(source=source,model=model,company=company))
+                if row["pricedTokens"] and (self.rate_book.lookup(model, day) or {}).get("evidenceState") == "inferred":
+                    inferred_days[day] += row["pricedTokens"]
+                    group["inferredTokens"] = group.get("inferredTokens", 0) + row["pricedTokens"]
                 for field in ("tokens","pricedTokens","cost","events"):
                     group[field] += row[field]
                 summary = sources.setdefault(source,dict(source=source,first=day,last=day,events=0,tokens=0))
@@ -770,7 +777,7 @@ class Ledger:
                 summary["tokens"] += row["tokens"]
             history = [dict(date=d,tokens=t) for d,t in days.items()]
             models = rank(model_groups.values())
-            self._summary = revision, (history,models,sources)
+            self._summary = revision, (history,models,sources,inferred_days)
             return self._summary[1]
 
     def data(self, day, days, *, trend_end=None):
@@ -785,13 +792,14 @@ class Ledger:
             totals = empty_group()
             models, projects, sessions = {}, {}, {}
             for row in db.execute("SELECT source,model,project,session,tokens,company,cost FROM events WHERE day=?",(day,)):
-                add(totals,row)
+                inferred = (self.rate_book.lookup(row["model"], day) or {}).get("evidenceState") == "inferred"
+                add(totals,row,inferred)
                 m = (row["model"],row["company"],row["source"])
                 p = row["project"]
                 s = (row["session"],row["model"],row["source"],p)
-                add(models.setdefault(m,empty_group(model=m[0],company=m[1],source=m[2])),row)
-                add(projects.setdefault(p,empty_group(project=p)),row)
-                add(sessions.setdefault(s,empty_group(session=s[0],model=s[1],source=s[2],project=p)),row)
+                add(models.setdefault(m,empty_group(model=m[0],company=m[1],source=m[2])),row,inferred)
+                add(projects.setdefault(p,empty_group(project=p)),row,inferred)
+                add(sessions.setdefault(s,empty_group(session=s[0],model=s[1],source=s[2],project=p)),row,inferred)
             descriptions = {}
             for source,session,summary,kind in db.execute("""
                     SELECT source,session,summary,kind FROM session_descriptions
@@ -813,13 +821,16 @@ class Ledger:
                 COALESCE(SUM(cost),0) AS cost,COUNT(*) AS events FROM events
                 WHERE day BETWEEN ? AND ? OR day=? GROUP BY day""",(start.isoformat(),end.isoformat(),today))}
             # Keep the sidebar and all visible points in the same read transaction.
+            history,all_models,counts,inferred_days = self._historical(db)
+            for label, row in daily.items():
+                if inferred_days[label]:
+                    row["inferredTokens"] = inferred_days[label]
             today_totals = daily.get(today, empty_group()).copy()
             today_totals.pop("date", None)
             trend = []
             for i in range(days):
                 label = (start+dt.timedelta(days=i)).isoformat()
                 trend.append(daily.get(label,empty_group(date=label)))
-            history,all_models,counts = self._historical(db)
             usage, priced = collections.Counter(), collections.Counter()
             for group in models.values():
                 usage[group["model"]] += group["tokens"]
@@ -885,9 +896,10 @@ class Ledger:
                 key = (rec["model"],rec["source"])
                 row = rows.setdefault(key,empty_group(model=key[0],source=key[1],company=rec["company"],
                     url=quote.get("url") or "",notes=set(),pieces={},evidence={}))
-                add(row,rec)
+                add(row,rec,quote.get("evidenceState") == "inferred")
                 if quote.get("cost") is not None:
-                    proof = {k:quote.get(k) for k in ("url","checked","effectiveFrom","effectiveTo","termsUrl")}
+                    proof = {k:quote.get(k) for k in ("url","checked","effectiveFrom","effectiveTo","termsUrl",
+                                                       "evidenceState","observedBefore","observedAfter","priceSource")}
                     row["evidence"][tuple(proof.values())] = proof
                 if quote.get("note"):
                     row["notes"].add(quote["note"].split(" · ",1)[0])

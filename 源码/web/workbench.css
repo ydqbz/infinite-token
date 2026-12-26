@@ -31,6 +31,15 @@ html[data-motion="off"] :is(.update-tick,.update-sweep){animation:none}
 }
 .trend-value:is([data-priority="0"], [data-priority="1"]) {color: var(--ink)}
 .trend-detail:not([hidden]) + .trend-summary {display: none}
+.trend-day.inferred i {
+  width: 7px;
+  height: 7px;
+  background: var(--panel);
+  border: 1.5px solid var(--studio-accent-text,var(--red));
+}
+/* Anchor the text above the date without plotting an unpriced day at zero. */
+.trend-day.pending i {position: absolute; top: var(--point)}
+.trend-foot {line-height: 1.5; overflow-wrap: anywhere}
 .hero .metric-value {position: relative}
 /* The transparent text remains selectable and is read as one number. */
 .metric-exact {position: absolute; inset: 0; opacity: 0}

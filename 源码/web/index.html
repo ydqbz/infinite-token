@@ -115,13 +115,12 @@
       <button id="done-update" type="button" hidden>关闭</button>
     </div>
   </dialog>
-  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.3">
+  <dialog id="whats-new" aria-labelledby="whats-new-title" data-batch="release-1.5.5">
     <div class="update-head"><img src="/assets/brand.svg" alt="" width="34" height="26"><span>Infinite Token</span></div>
     <h2 id="whats-new-title" tabindex="-1" autofocus>本次更新</h2>
     <dl class="change-list" tabindex="0" aria-label="更新内容">
-      <div><dt>额度旁的小钟</dt><dd>Codex额度超过15分钟没有更新时，百分比旁会出现小钟。展开“用量概览”可以查看上次同步时间。收到新读数后，小钟自动消失。</dd></div>
-      <div><dt>版本目录自动更新</dt><dd>使用默认账本且程序放在V1.5.3这类版本目录时，下次从软件内升级会同步目录名和桌面快捷方式。自定义目录保持原名。</dd></div>
-      <div><dt>清理旧升级文件</dt><dd>新版启动并核对账本后，自动清理可识别的旧安装包和旧更新说明，保留账本、设置和价格历史。</dd></div>
+      <div><dt>自动补算历史费用</dt><dd>几天没打开软件也能补算。缺少当天价格时，同一模型前后两次核价一致，就按每次调用的用量分项计算。</dd></div>
+      <div><dt>补算金额可核对</dt><dd>趋势图中带≈的费用含补算金额。打开当日收据可查看依据。遇到调价或缺少用量明细，相关记录仍显示待计价。</dd></div>
     </dl>
     <form method="dialog"><button id="ack-whats-new" class="update-primary">知道了</button></form>
   </dialog>

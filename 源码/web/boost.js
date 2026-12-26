@@ -427,12 +427,12 @@
     attachMonitor();
   }
 
-  function displayMode(on) {
+  function displayMode(on, restoring=false) {
     root.classList.toggle('studio-active',on);
     // Re-render theme colors and swap the two dashboards under the middle of the fade.
     StudioInsights.apply();
     if(on){
-      if(typeof state!=='undefined' && state.view!=='overview' && typeof selectView==='function')selectView('overview');
+      if(!restoring && typeof state!=='undefined' && state.view!=='overview' && typeof selectView==='function')selectView('overview');
       attachMonitor();
     }else{
       monitor?.remove();monitor=null;
@@ -446,13 +446,16 @@
     if(root.classList.contains('studio-active')!==active)displayMode(active);
   }
 
-  function setActive(on) {
+  function setActive(on, restoring=false) {
     if(on===active)return;
     clearTimeout(sceneTimer);clearTimeout(phaseTimer);
     veil.style.setProperty('--veil-from',getComputedStyle(veil).opacity);
     active=on;
     root.dataset.boostPhase=on?'entering':'leaving';
-    if(background || root.dataset.motion==='off')finishTransition();
+    if(restoring){
+      root.dataset.boostPhase=on?'running':'off';
+      displayMode(on,true);
+    }else if(background || root.dataset.motion==='off')finishTransition();
     else{
       sceneTimer=setTimeout(()=>displayMode(on),on?550:leaveMs*.4);
       phaseTimer=setTimeout(finishTransition,on?enterMs:leaveMs);
@@ -485,7 +488,13 @@
     poll();
   }
 
-  function desktopMode(show, hidden){
+  let handingOff=false;
+  function desktopMode(show, hidden, resumeId){
+    if(!hidden)handingOff=false;
+    if(show&&resumeId&&/^[a-f0-9]{32}$/.test(resumeId)&&resumeId!==monitorId){
+      stopStream();
+      monitorId=resumeId;
+    }
     if(floating===show && background===hidden)return;
     floating=show;background=hidden;
     if(hidden)finishTransition();
@@ -546,10 +555,12 @@
       if(root.dataset.motion==='off' && ['entering','leaving'].includes(root.dataset.boostPhase))finishTransition();
     });
     document.addEventListener('visibilitychange',syncStream);
-    window.addEventListener('pagehide',stopStream);
+    window.addEventListener('pagehide',()=>{if(!handingOff)stopStream();});
     window.addEventListener('pageshow',syncStream);
     sync();
   }
-  window.InfiniteBoost={sync,setActive,desktopMode,desktopReading,desktopModels,desktopSignals,wake,get active(){return active;}};
+  window.InfiniteBoost={sync,setActive,desktopMode,desktopReading,desktopModels,desktopSignals,wake,
+    handoff(){handingOff=floating;return floating?monitorId:null;},
+    get sampled(){return !!snapshot;},get active(){return active;}};
   init();
 })();

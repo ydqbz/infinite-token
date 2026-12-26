@@ -52,16 +52,19 @@ class ProjectFlow:
             if ident not in buckets:
                 buckets[ident] = empty_group(items={})
             bucket = buckets[ident]
-            add(bucket, row)
             event = json.loads(row["payload"])
             event["model"] = row["model"]
             quote = pricing.quote_row(event, book.lookup(row["model"], day)) if row["cost"] is not None else {}
+            inferred = quote.get("evidenceState") == "inferred"
+            add(bucket, row, inferred)
             for label, n, cost in breakdown(event, quote, row["tokens"]):
                 item = bucket["items"].setdefault(label, dict(label=label,tokens=0,pricedTokens=0,cost=0.0))
                 item["tokens"] += n
                 if cost is not None:
                     item["pricedTokens"] += n
                     item["cost"] += cost
+                    if inferred and n:
+                        item["inferredTokens"] = item.get("inferredTokens", 0) + n
         with self.lock:
             self.daily[key] = buckets
             if len(self.daily) > 512:
@@ -99,11 +102,15 @@ class ProjectFlow:
                 for group in (project, pair, model, model["sources"][tool], totals):
                     for field in ("events", "tokens", "pricedTokens", "cost"):
                         group[field] += bucket[field]
+                    if bucket.get("inferredTokens"):
+                        group["inferredTokens"] = group.get("inferredTokens", 0) + bucket["inferredTokens"]
                 for label, part in bucket["items"].items():
                     for items in (pair["items"], model["items"]):
                         item = items.setdefault(label, dict(label=label,tokens=0,pricedTokens=0,cost=0.0))
                         for field in ("tokens", "pricedTokens", "cost"):
                             item[field] += part[field]
+                        if part.get("inferredTokens"):
+                            item["inferredTokens"] = item.get("inferredTokens", 0) + part["inferredTokens"]
         order = {label: i for i,label in enumerate(("普通输入","缓存读取","缓存写入（5分钟）","缓存写入（1小时）","缓存写入（30分钟）","缓存写入（12小时）","输出（含推理）"))}
         def sorted_items(group):
             return sorted(group["items"].values(), key=lambda item: order.get(item["label"],99))
@@ -112,7 +119,7 @@ class ProjectFlow:
             for key, pair in project["models"].items():
                 # Transpose existing project-model pairs without duplicating every line item.
                 models[key]["projects"].append(dict(project=project["project"],
-                    tokens=pair["tokens"], pricedTokens=pair["pricedTokens"], cost=pair["cost"], events=pair["events"]))
+                    **{k:v for k,v in pair.items() if k in ("tokens","pricedTokens","cost","events","inferredTokens")}))
                 pair["items"] = sorted_items(pair)
             project["models"] = rank(project["models"].values())
         for model in models.values():

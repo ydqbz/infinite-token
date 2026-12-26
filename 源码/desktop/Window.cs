@@ -11,7 +11,7 @@ internal sealed partial class LedgerWindow : Form
 {
     private readonly Uri endpoint;
     private readonly string profile;
-    private readonly WebView2 browser = new WebView2();
+    private WebView2 browser;
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string id);
@@ -54,7 +54,8 @@ internal sealed partial class LedgerWindow : Form
 
     private void ReceiveMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
-        if (!IsAppPage(args.Source) || !IsAppPage(browser.CoreWebView2.Source)) return;
+        if (browser == null || sender != browser.CoreWebView2 ||
+            !IsAppPage(args.Source) || !IsAppPage(browser.CoreWebView2.Source)) return;
         string message;
         try { message = args.TryGetWebMessageAsString(); }
         catch (ArgumentException) { return; }
@@ -78,9 +79,6 @@ internal sealed partial class LedgerWindow : Form
         Size = new Size(Math.Min(Width, work.Width), Math.Min(Height, work.Height));
         MinimumSize = new Size(600, 420);
         BackColor = background;
-        browser.DefaultBackgroundColor = BackColor;
-        browser.Dock = DockStyle.Fill;
-        Controls.Add(browser);
         SetupDesktop(parentPid, silent, startupExe);
         ApplyTitleBar(BackColor, BackColor.GetBrightness() > .5f ? Color.Black : Color.White);
         if (parentPid > 0)
@@ -104,30 +102,61 @@ internal sealed partial class LedgerWindow : Form
 
     private async void Initialize()
     {
+        if (browser != null || quitting || IsDisposed) return;
+        var view = browser = new WebView2 { DefaultBackgroundColor = BackColor, Dock = DockStyle.Fill };
+        Controls.Add(view);
         try
         {
             CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, profile);
-            await browser.EnsureCoreWebView2Async(env);
-            browser.CoreWebView2.WebMessageReceived += ReceiveMessage;
-            browser.CoreWebView2.NewWindowRequested += (s, e) => {
-                e.Handled = true;
-                if (e.IsUserInitiated) OpenOfficial(e.Uri);
-            };
-            browser.CoreWebView2.NavigationStarting += (s, e) => {
-                Uri target;
-                if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out target) ||
-                    !String.Equals(target.GetLeftPart(UriPartial.Authority), endpoint.GetLeftPart(UriPartial.Authority), StringComparison.Ordinal))
-                {
-                    e.Cancel = true;
-                    if (e.IsUserInitiated) OpenOfficial(e.Uri);
-                }
-            };
-            browser.CoreWebView2.NavigationCompleted += (s, e) => {
-                if (!e.IsSuccess && !IsDisposed && !quitting) Fallback();
-            };
-            browser.CoreWebView2.Navigate(endpoint.AbsoluteUri);
+            if (view != browser || quitting) return;
+            await view.EnsureCoreWebView2Async(env);
+            if (view != browser || quitting) return;
+            var core = view.CoreWebView2;
+            core.WebMessageReceived += ReceiveMessage;
+            core.NewWindowRequested += NewWindow;
+            core.NavigationStarting += Navigating;
+            core.NavigationCompleted += Navigated;
+            core.Navigate(endpoint.AbsoluteUri + (resumePage == null ? "" : "#" + resumePage.view));
         }
-        catch (Exception) { if (!IsDisposed && !quitting) Fallback(); }
+        catch (Exception) { if (view == browser && !IsDisposed && !quitting) Fallback(); }
+    }
+
+    private void NewWindow(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (e.IsUserInitiated) OpenOfficial(e.Uri);
+    }
+
+    private void Navigating(object sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        Uri target;
+        if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out target) ||
+            !String.Equals(target.GetLeftPart(UriPartial.Authority), endpoint.GetLeftPart(UriPartial.Authority), StringComparison.Ordinal))
+        {
+            e.Cancel = true;
+            if (e.IsUserInitiated) OpenOfficial(e.Uri);
+        }
+    }
+
+    private void Navigated(object sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess && !IsDisposed && !quitting && browser != null && sender == browser.CoreWebView2)
+            Fallback();
+    }
+
+    private void ReleasePage()
+    {
+        var view = browser;
+        var core = view.CoreWebView2;
+        core.WebMessageReceived -= ReceiveMessage;
+        core.NewWindowRequested -= NewWindow;
+        core.NavigationStarting -= Navigating;
+        core.NavigationCompleted -= Navigated;
+        ready = false;
+        lastHidden = lowMemory = null;
+        browser = null;
+        Controls.Remove(view);
+        view.Dispose();
     }
 
     private void Fallback()
@@ -166,7 +195,7 @@ internal sealed partial class LedgerWindow : Form
             {
                 window.FormClosed += (s,e) => context.ExitThread();
                 if (!silent) window.Show();
-                window.BeginInvoke(new Action(window.Initialize));
+                window.BeginInvoke(new Action(window.StartDesktop));
                 Application.Run(context);
             }
         }

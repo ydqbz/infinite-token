@@ -31,6 +31,7 @@ function hasPriceGap(p){
 }
 function dayPriceStatus(p){
  if(hasPriceGap(p))return p.pricedTokens>0?"部分计价":"待计价";
+ if(p.evidenceState==="inferred")return p.usedTokens>0?"已补算":"可补算";
  return p.applicable?(p.usedTokens>0?"已计价":"可计价"):p.evidenceState==="prelaunch"?"尚未发布":"待核实";
 }
 function priceGap(p,day){
@@ -78,7 +79,9 @@ function priceDetail(p,day,added) {
  meta.push(["公开发布日期",p.releasedOn||"待核实"]);
  if(p.evidenceState==="reference"&&p.lastObservedOn)meta.push(["此前最近记录",p.lastObservedOn]);
  if(p.applicable&&p.checked)meta.push(["核价日期",p.checked]);
- if(p.applicable&&p.effectiveFrom)meta.push(["费率适用期",p.effectiveFrom+(p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?" 至 "+p.effectiveTo:"")]);
+ const inferred=p.evidenceState==="inferred";
+ if(inferred)meta.push(["同价核对日期",p.observedBefore+"、"+p.observedAfter]);
+ if(p.applicable&&p.effectiveFrom)meta.push([inferred?"补算日期":"费率适用期",p.effectiveFrom+(p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?" 至 "+p.effectiveTo:"")]);
  const proof=link(p.evidenceUrl||p.url,p.evidenceState==="unpriced"?"官方价格页":"价格依据");
  const terms=p.termsUrl&&p.termsUrl!==(p.evidenceUrl||p.url)?link(p.termsUrl,"计价条款"):"";
  const launch=p.releaseUrl&&p.releaseUrl!==(p.evidenceUrl||p.url)?link(p.releaseUrl,"发布记录"):"";

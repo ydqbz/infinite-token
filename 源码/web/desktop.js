@@ -411,6 +411,7 @@
       peerModel:safe(peer?active.find(x=>x.source===stablePeer):shared?models[1]:null)};
   }
 
+  let resumingUntil=0;
   function update(){
     if(!host)return;
     const d=state.data;
@@ -420,6 +421,10 @@
     const panel=explicit==="light"?"#f9f8fb":explicit==="dark"?"#252229":theme.panel;
     const bg=explicit==="light"?"#f2f1f6":explicit==="dark"?"#19171d":theme.bg;
     const info=activity(sub), today=info?.today, peerToday=info?.peerToday;
+    // Keep the last native reading visible until the new dashboard has caught up.
+    if(resumingUntil&&host.options.floating&&Date.now()<resumingUntil&&
+       (!InfiniteBoost.sampled||!info||!d||!quotaReady))return;
+    resumingUntil=0;
     const t=(host.hidden&&cache?.change>=(d?.status?.changeId??-1)?info?.todayTotals:null)
       ?? d?.todayTotals ?? (d?.date===localDate()?d?.totals:null);
     const {floating,first,last,singleRate,dualRate}=host.options;
@@ -444,10 +449,37 @@
     bridge.postMessage("reading:"+reading);
   }
 
+  // A dialog or unsubmitted edit is more valuable than reclaiming the page.
+  // Keep all return state in the native window only, never on disk.
+  const viewFields=["followToday","date","windowEnd","days","metric","period","company","source","model"];
+  function prepareSleep(){
+    if(!host?.hidden||document.querySelector("dialog[open]:not(#whats-new)"))return null;
+    for(const field of document.querySelectorAll("textarea,input:not([type=checkbox]):not([type=range]):not([type=hidden])")){
+      if(field.id!=="date"&&!field.dataset.captionText&&field.dataset.edited==="1"&&field.value!==field.defaultValue)return null;
+    }
+    const fields=Object.fromEntries(viewFields.map(k=>[k,state[k]]));
+    const context=JSON.stringify({fields,y:window.scrollY,top:$("main").scrollTop});
+    if(context.length>1600)return null;
+    return {view:state.view,context,monitor:InfiniteBoost.handoff()};
+  }
+  function resumeView(saved){
+    stableMain=saved.main||"";stablePeer=saved.peer||"";
+    resumingUntil=Date.now()+4000;
+    if(!saved.context)return;
+    const {fields,y,top}=JSON.parse(saved.context);
+    for(const key of viewFields)if(typeof fields[key]===typeof state[key])state[key]=fields[key];
+    if(state.followToday)state.date=state.windowEnd=localDate();
+    const view=state.view;
+    load().then(()=>requestAnimationFrame(()=>{
+      if(state.view===view){if(top)$("main").scrollTop=top;if(y)window.scrollTo(0,y);}
+    }));
+  }
+  let quotaReady=false;
   function sync(message){
     const reloadQuota=!host||host.options.floating!==message.options.floating||host.hidden!==message.hidden;
     const restored=host?.hidden&&!message.hidden;
     host=message;
+    if(message.resume)resumeView(message.resume);
     if(restored){
       if(deferredChange>(state.data?.status?.changeId??0)||state.data?.today!==localDate())load();
       deferredChange=0;
@@ -459,12 +491,14 @@
     toggleButton.setAttribute("aria-pressed",String(show));
     toggleButton.setAttribute("aria-label",action);
     toggleButton.title=action+(host.options.hotkeys&&!host.keyConflict.includes("Ctrl+Alt+T")?"  Ctrl+Alt+T":"");
-    InfiniteBoost.desktopMode(show,host.hidden);
+    InfiniteBoost.desktopMode(show,host.hidden,message.monitor);
+    if(message.resume&&message.boost)InfiniteBoost.setActive(true,true);
     mount();
     if(reloadQuota){
       lastReading="";
       lastQuota=Date.now();
-      StudioInsights.loadQuota();
+      const request=StudioInsights.loadQuota();
+      if(message.resume)Promise.resolve(request).finally(()=>{quotaReady=true;update();});
     }
     update();
   }
@@ -505,6 +539,7 @@
   }
   document.addEventListener("compositionend",editCaption);
   document.addEventListener("input",e=>{
+    if(e.isTrusted&&e.target.dataset)e.target.dataset.edited="1";
     editCaption(e);
     if(Object.hasOwn(sizes,e.target.dataset.desk))e.target.nextElementSibling.textContent=e.target.value+"%";
   });
@@ -545,6 +580,6 @@
       }
     }
   });
-  window.InfiniteDesktop={update,mount,deferUsage,importQuota:()=>send("import-quota")};
+  window.InfiniteDesktop={update,mount,deferUsage,prepareSleep,get hidden(){return !!host?.hidden;},importQuota:()=>send("import-quota")};
   send("ready");
 })();

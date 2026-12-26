@@ -27,8 +27,9 @@ from preferences import Preferences
 from updates import UpdateManager
 from install_update import cleanup_finished, cleanup_previous, start_install
 from desktop_host import DesktopHost
+from strip_channel import StripChannel
 
-VERSION = "1.5.3"
+VERSION = "1.5.5"
 BASE = Path(sys.executable).resolve().parent if getattr(sys,"frozen",False) else Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 HEARTBEAT = b"""(() => {
@@ -160,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.result(update_view(self.server))
             except (ValueError,RuntimeError,OSError) as exc:
                 return self.result({"error":str(exc)[:240]},409)
-        if path in ("/api/preferences","/api/source-roots","/api/quotas","/api/live/stop","/api/projects/assign",
+        if path in ("/api/preferences","/api/source-roots","/api/quotas","/api/live/stop","/api/projects/assign","/api/strip",
                     "/api/quotas/image/preview","/api/quotas/image"):
             try:
                 size = int(self.headers.get("Content-Length","0"))
@@ -169,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data,dict):
                     raise ValueError("无效的配置")
+                if path == "/api/strip":
+                    return self.result(self.server.strip.read(data))
                 if path == "/api/preferences":
                     return self.result(self.server.preferences.save(data))
                 if path in ("/api/quotas/image/preview","/api/quotas/image"):
@@ -435,6 +438,7 @@ def main():
         server.preferences = Preferences(args.data_dir)
         server.insights = Insights(server.ledger, server.preferences)
         server.live = LiveMonitors(server.ledger.directory, on_usage=server.ledger.live_usage)
+        server.strip = StripChannel(server)
         portable = getattr(sys,"frozen",False) and os.name == "nt"
         server.tray_launch = args.tray
         server.desktop = DesktopHost(server.url, args.data_dir, sys.executable if portable and use_default else "-",

@@ -15,7 +15,7 @@ const list = value => Array.isArray(value) ? value : [];
 const fmt = value => number.format(Number(value)||0);
 const usd = value => (value>0 && value<.01) ? "<$0.01" : money.format(Number(value)||0);
 const covered = r => Number(r?.pricedTokens)>0;
-const amount = r => covered(r) ? usd(r.cost) : "待计价";
+const amount = r => covered(r) ? (r.inferredTokens>0?"≈":"")+usd(r.cost) : "待计价";
 function coverageRate(r){
   if(!(r.tokens>0))return "";
   if(r.pricedTokens===r.tokens)return "100%";
@@ -29,8 +29,9 @@ function coverage(r){
 }
 const partial = r => covered(r)&&r.pricedTokens<r.tokens;
 const btn = (label,attrs,cls="link-btn") => `<button class="${cls}" ${attrs}>${esc(label)}</button>`;
+const dateInBeijing = new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"});
 function localDate() {
-  const parts = new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
+  const parts = dateInBeijing.formatToParts(new Date());
   const p=Object.fromEntries(parts.map(x=>[x.type,x.value]));
   return `${p.year}-${p.month}-${p.day}`;
 }
@@ -222,7 +223,7 @@ function models(d){
   const matching=byCompany.filter(r=>!state.source||r.source===state.source);
   if(state.model&&!matching.some(r=>r.model===state.model))state.model="";
   const rows=matching.filter(r=>!state.model||r.model===state.model);
-  const total={tokens:0,pricedTokens:0,cost:0};
+  const total={tokens:0,pricedTokens:0,inferredTokens:0,cost:0};
   for(const row of rows){for(const key of Object.keys(total))total[key]+=Number(row[key])||0;}
   const range=`<div class="period-group" role="group" aria-label="模型统计范围">${[["day","所选日期"],["all","全部历史"]].map(([v,l])=>`<button data-period="${v}" aria-pressed="${state.period===v}">${l}</button>`).join("")}</div>`;
   const when=state.period==="all"?"全部已记录历史":esc(d.date);
@@ -240,11 +241,11 @@ function sessionGroups(sessions){
     const key=r.session && r.session!=="未知会话" ? JSON.stringify([r.source,r.session]) : Symbol();
     let group=groups.get(key);
     if(!group){
-      group={...r,tokens:0,pricedTokens:0,cost:0,events:0,lines:[]};
+      group={...r,tokens:0,pricedTokens:0,inferredTokens:0,cost:0,events:0,lines:[]};
       groups.set(key,group);
     }
     group.lines.push(r);
-    for(const field of ["tokens","pricedTokens","cost","events"])group[field]+=r[field]||0;
+    for(const field of ["tokens","pricedTokens","inferredTokens","cost","events"])group[field]+=r[field]||0;
   }
   return [...groups.values()].sort((a,b)=>b.tokens-a.tokens||b.events-a.events);
 }
@@ -377,7 +378,10 @@ function receiptEvidence(row,index,scope){
  const page=listPage("receipt-evidence-"+index,scope,proofs,"计价依据");
  const html=page.rows.map(p=>{
   const range=p.effectiveFrom?(p.effectiveTo&&p.effectiveTo!==p.effectiveFrom?`${p.effectiveFrom} 至 ${p.effectiveTo}`:p.effectiveFrom):"未指定";
-  return `<p class="source-note">适用日期 ${esc(range)}　·　核价 ${esc(p.checked||"未知")}　${link(p.url,"价格依据")} ${p.termsUrl!==p.url?link(p.termsUrl,"计价条款"):""}</p>`;
+  const basis=p.evidenceState==="inferred"
+    ? `补算日期 ${range} · ${p.observedBefore}与${p.observedAfter}核价一致`
+    : `适用日期 ${range} · 核价 ${p.checked||"未知"}`;
+  return `<p class="source-note">${esc(basis)} ${link(p.url,"价格依据")} ${p.termsUrl!==p.url?link(p.termsUrl,"计价条款"):""}</p>`;
  }).join("");
  return `<details class="receipt-evidence" data-evidence-key="${esc(scope)}" ${proofs.length===1?"open":""}><summary>计价依据（${proofs.length}条）</summary>${html}${page.footer}</details>`;
 }

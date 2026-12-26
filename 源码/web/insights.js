@@ -70,7 +70,8 @@ const StudioInsights = (() => {
   media.addEventListener("change",apply);
   const numberFmt=new Intl.NumberFormat("zh-CN",{maximumFractionDigits:3});
   const fmtCount=n=>numberFmt.format(n);
-  const displayTime=(ts,seconds=false)=>new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",...(seconds?{second:"2-digit"}:{}),hourCycle:"h23"}).format(ts*1000);
+  const clocks=[false,true].map(seconds=>new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",...(seconds?{second:"2-digit"}:{}),hourCycle:"h23"}));
+  const displayTime=(ts,seconds=false)=>clocks[seconds?1:0].format(ts*1000);
   let quotaData=null,quotaRequest=null,quotaRead=0,quotaWrite=0,quotaIssue="",quotaExpiry;
   let detailProvider="",modePreview=false;
   const windowPeriod=row=>String(row.window).split(" · ").pop();
@@ -476,6 +477,7 @@ const StudioInsights = (() => {
     }
   }
   function paintQuota(pageChanged=false){
+    if(window.InfiniteDesktop?.hidden)return;
     const mini=document.querySelector("[data-si-mini]"),grid=document.querySelector("[data-si-grid]");
     if(!quotaData){
       if(quotaIssue){

@@ -32,7 +32,7 @@ function heroValue(text) {
 }
 function heroCoverage(t){
  if(!t.tokens)return "";
- const rate = `计价覆盖${esc(coverageRate(t))}`;
+ const rate = `计价覆盖${esc(coverageRate(t))}`+(t.inferredTokens>0?(t.inferredTokens===t.pricedTokens?" · 按前后同价补算":" · 含补算"):"");
  if(t.pricedTokens===t.tokens)return `<span class="pricing-covered">${rate}</span>`;
  return `<button class="pricing-gap" data-action="unpriced" aria-haspopup="dialog">
    <span>${rate}</span><strong>${fmt(t.tokens-t.pricedTokens)}Token待计价 <span aria-hidden="true">↗</span></strong>

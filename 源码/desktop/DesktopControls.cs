@@ -257,7 +257,11 @@ internal sealed partial class LedgerWindow
         compactItem = menu.Command("悬停时展开", "expand", () => DesktopCommand("compact:" + (options.compact ? "0" : "1")));
         boostItem = menu.Command("开启 Boost", "boost", ToggleBoost);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Command("桌面设置", "settings", () => { RestoreMain(); Post(new { type = "desktop-settings" }); });
+        menu.Command("桌面设置", "settings", () => {
+            RestoreMain();
+            if (ready) Post(new { type = "desktop-settings" });
+            else openSettings = true;
+        });
         menu.Command("退出 Infinite Token", "exit", Quit);
         menu.Arrange();
         menu.Opening += (s,e) => {
@@ -269,7 +273,7 @@ internal sealed partial class LedgerWindow
             pinItem.Checked = options.pinned;
             compactItem.Checked = options.compact;
             boostItem.Text = boosted ? "退出 Boost" : "开启 Boost";
-            boostItem.Enabled = ready;
+            boostItem.Enabled = ready || browser == null;
         };
         tray.Icon = Icon;
         tray.Text = "Infinite Token";
@@ -278,8 +282,11 @@ internal sealed partial class LedgerWindow
         tray.Visible = true;
 
         ConfigureKeys();
-        pulse.Tick += (s,e) => Post(new { type = "desktop-tick" });
-        // The hidden WebView may throttle JS timers. Wake it only for a visible meter.
+        pulse.Tick += (s,e) => {
+            if (ready) Post(new { type = "desktop-tick" });
+            else PollStrip();
+        };
+        releaseTimer.Tick += (s,e) => SleepPage();
         VisibleChanged += (s,e) => SendState();
         Resize += (s,e) => {
             if (WindowState != FormWindowState.Minimized)
@@ -294,6 +301,7 @@ internal sealed partial class LedgerWindow
             if (showSignal != null) showSignal.Dispose();
             ReleaseKeys();
             pulse.Dispose();
+            releaseTimer.Dispose();
             tray.Visible = false;
             tray.Dispose();
             if (meter != null) meter.Dispose();
@@ -348,7 +356,10 @@ internal sealed partial class LedgerWindow
                 meter.Dismiss += () => SetFloating(false);
                 meter.LockRequested += () => DesktopCommand(options.locked ? "locked:0" : "locked:1");
                 meter.PinDetails += () => DesktopCommand(options.compact ? "compact:0" : "compact:1");
-                meter.RequestRefresh += () => Post(new { type = "desktop-refresh" });
+                meter.RequestRefresh += () => {
+                    if (ready) Post(new { type = "desktop-refresh" });
+                    else PollStrip(true);
+                };
                 sources.SetTools(Tools, (secondary, tool) => DesktopCommand((secondary ? "peer:" : "tool:") + tool));
                 sources.Closed += (sender,args) => meter.FinishSelection();
                 meter.ChooseTool += secondary =>
@@ -379,7 +390,11 @@ internal sealed partial class LedgerWindow
 
     private void ToggleBoost()
     {
-        Post(new { type = "desktop-boost" });
+        if (ready) Post(new { type = "desktop-boost" });
+        else {
+            boosted = !boosted;
+            SendState(true);
+        }
     }
 
     private void RestoreMain()
@@ -389,7 +404,8 @@ internal sealed partial class LedgerWindow
         if (WindowState == FormWindowState.Minimized)
             WindowState = minimizedFromMaximized ? FormWindowState.Maximized : FormWindowState.Normal;
         Activate();
-        browser.Focus();
+        Initialize();
+        if (ready) browser.Focus();
         SendState();
     }
 
@@ -433,14 +449,26 @@ internal sealed partial class LedgerWindow
     private bool? lastHidden, lowMemory;
     private void SendState(bool force = false)
     {
-        if (quitting || !ready) return;
+        if (quitting || !desktopStarted) return;
         bool hidden = !Visible || WindowState == FormWindowState.Minimized;
-        pulse.Enabled = options.floating;
+        if (!hidden)
+        {
+            releaseTimer.Stop();
+            // Restoring from the taskbar can bypass RestoreMain entirely.
+            if (browser == null) Initialize();
+        }
+        if (hidden && ready && !releaseTimer.Enabled && !releasing) releaseTimer.Start();
+        pulse.Interval = options.floating ? 1000 : 30000;
+        pulse.Enabled = options.floating || !ready;
+        if (!ready)
+        {
+            if (force) { ++revision; PollStrip(); }
+            return;
+        }
         if (!force && lastHidden == hidden) return;
+        ++revision;
         lastHidden = hidden;
-        // Keep the renderer responsive while either UI is in use. In pure
-        // tray mode allow WebView2 to release its caches without suspending it.
-        bool idle = hidden && !options.floating;
+        bool idle = hidden;
         if (lowMemory != idle)
         {
             try
@@ -453,14 +481,24 @@ internal sealed partial class LedgerWindow
             catch (InvalidOperationException) { }
             catch (COMException) { }
         }
+        if (resumePage != null) { resumePage.main = lastMain; resumePage.peer = lastPeer; }
         Post(new { type = "desktop", hidden, options, keyConflict,
-            canStart = startupCommand != null, startup = ReadStartup() });
+            canStart = startupCommand != null, startup = ReadStartup(),
+            resume = resumePage, monitor = stripMonitor, boost = boosted });
+        resumePage = null;
+        stripMonitor = null;
     }
 
     private void DesktopCommand(string command)
     {
-        if (command == "ready") { ready = true; SendState(true); return; }
-        if (!ready || quitting) return;
+        if (quitting) return;
+        if (command == "ready") {
+            ready = true;
+            ++revision;
+            SendState(true);
+            if (openSettings) { openSettings = false; Post(new { type = "desktop-settings" }); }
+            return;
+        }
         switch (command)
         {
             case "import-quota": BeginInvoke(new Action(PickQuotaImage)); return;
@@ -575,21 +613,24 @@ internal sealed partial class LedgerWindow
         SendState(true);
     }
 
-    private void ReceiveReading(string data)
+    private bool ReceiveReading(string data)
     {
-        if (!ready || quitting) return;
+        if (quitting) return false;
         StripReading r;
         try { r = json.Deserialize<StripReading>(data); }
-        catch (Exception) { return; }
-        if (r == null || !r.Valid()) return;
+        catch (Exception) { return false; }
+        if (r == null || !r.Valid()) return false;
         foreach (string text in new[] { r.provider, r.rate, r.quota, r.cost, r.today })
-            if (String.IsNullOrEmpty(text) || text.Length > 48 || Regex.IsMatch(text, @"\p{Cc}")) return;
+            if (String.IsNullOrEmpty(text) || text.Length > 48 || Regex.IsMatch(text, @"\p{Cc}")) return false;
         if (palette.Key != r.bg+r.panel+r.accent)
         {
             palette = new MeterPalette(r.bg,r.panel,r.accent);
             ApplyMenuColors(palette);
         }
         boosted = r.boost;
+        lastMain = r.sourceName;
+        lastPeer = r.peerName;
+        r.reduced |= !SystemInformation.IsMenuAnimationEnabled;
         if (meter != null && options.floating)
         {
             if (reducedMotion != r.reduced)
@@ -607,5 +648,6 @@ internal sealed partial class LedgerWindow
         else if (r.quota != "—") hint += "\n" + r.provider + " " + r.quota;
         if (hint.Length > 63) hint = hint.Substring(0, 62) + "…";
         if (tray.Text != hint) tray.Text = hint;
+        return true;
     }
 }

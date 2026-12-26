@@ -1,7 +1,7 @@
 using System;
 using System.Text.RegularExpressions;
 
-// Only display fields from our own WebView2 page cross the native bridge.
+// Both the dashboard and local background reader send only display fields.
 // Session identifiers, titles and paths never enter this component.
 internal sealed class StripReading
 {

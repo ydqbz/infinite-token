@@ -64,7 +64,9 @@ function dailyTrend() {
   const rows=state.trend, fees=state.metric==="cost";
   const raw=r=>r[state.metric];
   const known=r=>r.events>0&&Number.isFinite(raw(r))&&raw(r)>=0&&(!fees||covered(r));
-  const label=r=>!r.events?"无记录":!known(r)?(fees?"待计价":"缺少用量"):(fees?usd(raw(r)):fmt(raw(r))+" Token");
+  const inferred=r=>fees&&known(r)&&r.inferredTokens>0;
+  const pending=r=>fees&&r.events>0&&r.tokens>0&&!known(r);
+  const label=r=>!r.events?"无记录":!known(r)?(fees?"待计价":"缺少用量"):(fees?amount(r):fmt(raw(r))+" Token");
   const max=Math.max(1,...rows.filter(known).map(raw));
   const {ceiling}=chartAxis(max,fees);
   const count=Math.max(1,rows.length);
@@ -90,14 +92,22 @@ function dailyTrend() {
   const columns=rows.map((r,i)=>{
     const selected=r.date===state.date, pos=known(r)?(100*y(raw(r))/150):97;
     const marked=i===0||i===count-1||selected||i%7===0;
-    const showValue=known(r)&&(count<=10||r===peak||marked);
+    const showValue=(known(r)||pending(r))&&(count<=10||r===peak||marked);
     const priority=selected?0:r===peak?1:2;
-    const pointLabel=showValue?'<span class="trend-value" data-priority="'+priority+'" aria-hidden="true">'+esc(fees?usd(raw(r)):trendTokenLabel(raw(r)))+'</span>':'';
-    return '<button type="button" data-day="'+esc(r.date)+'" class="trend-day '+(known(r)?'measured ':'')+(i===0||i===count-1?'end ':'')+(marked?'marked':'')+'" style="--point:'+pos+'%" aria-pressed="'+selected+'" aria-label="'+esc(r.date+' · '+label(r))+'" title="'+esc(r.date+' · '+label(r))+'"><i></i>'+pointLabel+'<small>'+esc(r.date.slice(5).replace("-","/"))+'</small></button>';
+    const detail=[r.date,label(r),inferred(r)?"前后核价一致，按相同费率补算":"",fees&&partial(r)?"已计价小计":""].filter(Boolean).join(" · ");
+    const pointLabel=showValue?'<span class="trend-value" data-priority="'+priority+'" aria-hidden="true">'+esc(fees?label(r):trendTokenLabel(raw(r)))+'</span>':'';
+    const status=inferred(r)?"measured inferred ":known(r)?"measured ":pending(r)?"pending ":"";
+    return '<button type="button" data-day="'+esc(r.date)+'" class="trend-day '+status+(i===0||i===count-1?'end ':'')+(marked?'marked':'')+'" style="--point:'+pos+'%" aria-pressed="'+selected+'" aria-label="'+esc(detail)+'" title="'+esc(detail)+'"><i></i>'+pointLabel+'<small>'+esc(r.date.slice(5).replace("-","/"))+'</small></button>';
   }).join("");
+  const summaryText=peak?'区间峰值<strong>'+esc(label(peak))+'</strong> · '+esc(peak.date):
+    rows.some(pending)?'已记录用量，费用待计价':'当前区间暂无可绘制的记录';
+  const notes=[];
+  if(rows.some(inferred))notes.push("≈ 前后同价补算");
+  if(peak&&rows.some(pending))notes.push(rows.filter(pending).length+"天待计价");
+  if(fees&&rows.some(partial))notes.push("部分日期仅含已计价小计");
   return '<section class="panel panel-inner daily-trend">'+header("用量趋势",controls)+
     '<div class="trend-graph"><div class="trend-y"><span>'+esc(axis(ceiling))+'</span><span>'+esc(axis(ceiling/2))+'</span><span>0</span></div><div class="trend-body '+(count>10?'dense':'')+'"><svg viewBox="0 0 1000 150" preserveAspectRatio="none" aria-hidden="true"><path class="trend-grid" d="M0 7H1000 M0 76H1000 M0 145H1000"/>'+paths+'</svg><trend-points class="trend-targets">'+columns+'</trend-points></div></div>'+
-    '<div class="trend-foot"><span class="trend-detail" hidden></span><span class="trend-summary">'+(peak?'区间峰值<strong>'+esc(label(peak))+'</strong> · '+esc(peak.date):'当前区间暂无可绘制的记录')+'</span>'+(fees&&rows.some(partial)?' · 部分日期仅含已计价小计':'')+'</div></section>';
+    '<div class="trend-foot"><span class="trend-detail" hidden></span><span class="trend-summary">'+[summaryText,...notes].join(" · ")+'</span></div></section>';
 }
 
 const estimateCounts={input:"100000",cached:"0",output:"5000",write5:"0",write1h:"0",write30:"0",write12h:"0"};
@@ -122,8 +132,9 @@ async function updateEstimate(){
   try{
     const quote=await get("/api/estimate?"+params);
     if(id!==estimateRevision||!section.isConnected)return;
-    output.textContent=quote.cost==null?"待计价":quote.cost>0&&quote.cost<.01?unitRate(quote.cost):usd(quote.cost);
-    note.textContent=quote.cost==null?quote.note:quote.band+" · "+section.dataset.date;
+    const inferred=quote.evidenceState==="inferred";
+    output.textContent=quote.cost==null?"待计价":(inferred?"≈":"")+(quote.cost>0&&quote.cost<.01?unitRate(quote.cost):usd(quote.cost));
+    note.textContent=quote.cost==null?quote.note:quote.band+" · "+section.dataset.date+(inferred?" · 前后同价补算":"");
   }catch{if(id===estimateRevision&&section.isConnected){output.textContent="—";note.textContent="暂时无法读取本地费率。";}}
 }
 document.addEventListener("input",e=>{
